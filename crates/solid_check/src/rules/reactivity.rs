@@ -344,7 +344,10 @@ enum Stale {
 /// The uses of the component's snapshots where they are stale.
 fn scan(cx: &CheckCx<'_, '_>, component: ComponentFn<'_, '_>) -> Vec<Group> {
     let captures = cx.captures(component);
-    if !captures.iter().any(|(_, snapshot)| !snapshot.intended) {
+    // A rendered choice (`Snapshot::rendered`, research C6) is `components-return-once`'s
+    // alone for now: its uses are not followed here (a follow-up).
+    let wanted = |snapshot: &Snapshot| !snapshot.intended && !snapshot.rendered;
+    if !captures.iter().any(|(_, snapshot)| wanted(snapshot)) {
         return Vec::new();
     }
     let scoping = &cx.facts.scoping;
@@ -352,7 +355,7 @@ fn scan(cx: &CheckCx<'_, '_>, component: ComponentFn<'_, '_>) -> Vec<Group> {
     // Every use, from the module's use index: a constant amount per reference.
     let mut uses: Vec<(SymbolId, Span, bool, ScopeId, bool, ReferenceId)> = Vec::new();
     for (symbol, snapshot) in captures.iter() {
-        if snapshot.intended {
+        if !wanted(snapshot) {
             continue;
         }
         for &reference in scoping.get_resolved_reference_ids(symbol) {

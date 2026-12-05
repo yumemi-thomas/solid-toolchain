@@ -1076,7 +1076,12 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
             let captures = self.captures();
             let mut decided = FxHashMap::default();
             for &(symbol, init) in found {
-                if captures.snapshot(symbol).is_some() {
+                // A rendered choice is followed here, as before it was a snapshot
+                // ([`Evidence::snapshot`]).
+                if captures
+                    .snapshot(symbol)
+                    .is_some_and(|snapshot| !snapshot.rendered)
+                {
                     continue;
                 }
                 let changes = self.changes_in(init, Some(&decided));
@@ -1138,6 +1143,11 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
         let Some(snapshot) = captures.snapshot(symbol) else {
             return false;
         };
+        // A rendered choice (`Snapshot::rendered`) is an alias here ([`Evidence::aliases`]),
+        // as before research C6 made it a snapshot.
+        if snapshot.rendered {
+            return false;
+        }
         // A snapshot only a signal that never changes made one (`Snapshot::folded`) is no
         // evidence here: a test asks its truthiness, which nothing proves moves.
         if !snapshot.candidates.is_empty() || snapshot.folded {

@@ -910,3 +910,48 @@ fn props_aliases_and_unwritten_lets() {
         assert_eq!(f.source(name), None, "{name}");
     }
 }
+
+/// Research C6 (#189): a choice whose branch is JSX is a snapshot of its test (the branch it
+/// chose, read once), marked `rendered`; JSX elsewhere, or a test that reads nothing that
+/// changes, is none. A read on a branch stays no evidence, JSX or not.
+#[test]
+fn rendered_choices() {
+    let f = facts(
+        "import { createSignal } from 'solid-js';\nexport function A(props) {\n  const [b, setB] = createSignal(false);\n  const [still] = createSignal(false);\n  setB(true);\n  const both = b() ? <i>x</i> : <b>y</b>;\n  const fragment = b() ? <>x</> : null;\n  const and = b() && <i />;\n  const or = props.label || (<Default />);\n  const nested = props.on ? (b() ? <i /> : <b />) : <u />;\n  const wrapped = b() ? (<i /> as any) : <b />;\n  const literal = b() ? 'x' : 'y';\n  const onBranch = cond ? <i>{b()}</i> : b();\n  const dead = false ? b() : <i />;\n  const unchanging = still() ? <i /> : <b />;\n  const left = <i /> || b();\n  const alone = <i />;\n  const pick = () => b() ? <i /> : <b />;\n  const picked = pick();\n  const plain = () => props.a;\n  const unread = () => cond ? <i /> : <b />;\n  return <i />;\n}",
+    );
+    for (name, source) in [
+        ("both", Source::Signal),
+        ("fragment", Source::Signal),
+        ("and", Source::Signal),
+        ("or", Source::Props),
+        ("nested", Source::Props),
+        ("wrapped", Source::Signal),
+        ("picked", Source::Signal),
+    ] {
+        let snapshot = f.snapshot(name).expect(name);
+        assert_eq!(snapshot.source, source, "{name}");
+        assert!(snapshot.rendered, "{name}");
+        assert!(snapshot.derived, "{name}");
+        assert_eq!(
+            snapshot.inline,
+            Inline::Unproven(Unsafe::Computed),
+            "{name}"
+        );
+    }
+    // `main`'s snapshot, not rendered.
+    assert!(!f.snapshot("literal").unwrap().rendered);
+    // No evidence in a test (a branch's read, a dead branch, a signal nothing writes), JSX not
+    // as a branch.
+    for name in ["onBranch", "dead", "unchanging", "left", "alone"] {
+        assert_eq!(f.source(name), None, "{name}");
+    }
+    // A derived function whose body is a choice: what a call of it holds, called or not.
+    let captures = &f.components[0].1;
+    let pick = captures.derived(f.symbol("pick")).expect("pick");
+    assert_eq!((pick.source, pick.rendered), (Source::Signal, true));
+    assert!(
+        captures.derived(f.symbol("plain")).is_none(),
+        "not a choice"
+    );
+    assert!(captures.derived(f.symbol("unread")).is_none(), "no source");
+}

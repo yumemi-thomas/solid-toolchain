@@ -96,7 +96,13 @@
 //! - **operators**: template literals, unary (not `delete`), binary and logical operators and
 //!   conditionals; a product that is `+0` whatever its sources hold (one factor only ever `0`,
 //!   the other only ever a finite number at least `+0`: `0 * b()`, `n() * m()` with `m` always
-//!   `0`; `Calls::range`, #207) is a neutral leaf, its reads no evidence,
+//!   `0`; `Calls::range`, #207) is a neutral leaf, its reads no evidence;
+//! - **rendered branches** (research C6, #189): JSX (an element or a fragment, through
+//!   parentheses and TypeScript's wrappers) written directly as a conditional's branch or a
+//!   logical operator's right operand (`b() ? <i /> : <b />`, `props.on && <Panel />`). The
+//!   compiler wraps every expression inside it, and a component it creates runs untracked: it
+//!   reads nothing once and proves nothing; only which branch was chosen is read once. Not
+//!   walked, and no evidence; the snapshot says so ([`Snapshot::rendered`]),
 //!
 //! with at least one leaf read once evaluated whenever the initializer is (not the right operand
 //! of a logical operator, not a conditional's branch: such a read may never run, and is no
@@ -222,6 +228,10 @@
 //!   (above): a snapshot's binding may be declared in such a block, not only in the body.
 //! - A snapshot's binding may be a `let` no reference writes; [`PropsObject`]s include the
 //!   aliases of props objects, and [`PropsObject::hidden`] is shared (`Arc<[String]>`).
+//! - A choice's JSX branch is no obstacle (research C6): [`Snapshot::rendered`] marks such a
+//!   snapshot, which a reader that follows uses of the binding may decline; and
+//!   [`Captures::derived`] holds what a call of a derived function whose body is a choice reads,
+//!   called or not.
 //!
 //! # Cost
 //!
@@ -475,6 +485,12 @@ pub struct Snapshot {
     /// those props ever change ([`Captures::props_constant`]): if none does, nothing the
     /// snapshot holds can go stale. Shared, as [`Snapshot::candidates`].
     pub props: Option<Arc<[(SymbolId, CompactStr)]>>,
+    /// A branch of a choice in the initializer is JSX (`b() ? <i /> : <b />`: rendered branches
+    /// in the module documentation, research C6): the binding holds the nodes of the branch
+    /// chosen when the body ran. Its source is read in a test (a conditional's, a logical's
+    /// left operand), never in a branch, which is no evidence. Shared through a derived
+    /// function's call ([`Snapshot::through`]).
+    pub rendered: bool,
     /// A plain binding's initializer (`const x = a() && b()`, no member, no derived function)
     /// whose every leaf never changes ([`crate::evaluation::Slots::never`]: invariant, or a read
     /// of a plain signal proven never to change): it gives the same value whenever it is
@@ -521,6 +537,7 @@ impl Clone for Snapshot {
             folded: self.folded,
             granted: self.granted,
             props: self.props.clone(),
+            rendered: self.rendered,
             never: self.never,
         }
     }
@@ -608,6 +625,9 @@ pub struct Captures {
     index: FxHashMap<SymbolId, usize>,
     /// The top-level `const`s that read a source without a proof it changes, and why.
     unproven: FxHashMap<SymbolId, Unproven>,
+    /// [`Captures::derived`]: what a call of each derived function whose body is a choice
+    /// holds, by the function's symbol.
+    derived: FxHashMap<SymbolId, Snapshot>,
     /// [`Captures::props_constant`]'s answers, by object and key.
     constant: RefCell<FxHashMap<(SymbolId, CompactStr), bool>>,
 }
@@ -630,6 +650,7 @@ impl Captures {
             props: props_objects(params, statements, sources),
             found: Vec::new(),
             unproven: FxHashMap::default(),
+            derived: FxHashMap::default(),
             why: Cell::new(None),
             accessor_read: Cell::new(false),
         };
@@ -645,6 +666,7 @@ impl Captures {
             snapshots: walk.found,
             index,
             unproven: walk.unproven,
+            derived: walk.derived,
             constant: RefCell::default(),
         }
     }
@@ -658,6 +680,15 @@ impl Captures {
     /// snapshot. `None` for a snapshot and for a `const` that reads no source. Constant time.
     pub fn unproven(&self, symbol: SymbolId) -> Option<Unproven> {
         self.unproven.get(&symbol).copied()
+    }
+
+    /// What a call of the derived function `symbol` holds (a snapshot of its body, read once
+    /// where the call runs: [`Snapshot::through`]'s answer for `const x = symbol()`), when its
+    /// body is a choice (a conditional or a logical operator, through parentheses and
+    /// TypeScript's wrappers: research C6, `return pick()` in #189). The call must come after
+    /// the declaration, which the caller checks. Constant time.
+    pub fn derived(&self, symbol: SymbolId) -> Option<&Snapshot> {
+        self.derived.get(&symbol)
     }
 
     /// The snapshots, in source order.
@@ -1169,12 +1200,23 @@ struct Walk<'s> {
     props: Vec<PropsObject>,
     found: Vec<(SymbolId, Snapshot)>,
     unproven: FxHashMap<SymbolId, Unproven>,
+    /// [`Captures::derived`].
+    derived: FxHashMap<SymbolId, Snapshot>,
     /// Why the last read declined is not proven, when it reads a source.
     why: Cell<Option<Unproven>>,
     /// The initializer [`Walk::declarator`] classifies read a plain accessor's call (a
     /// leaf the call graph answered: [`Snapshot::never`] is asked only then, so a snapshot of
     /// props alone never builds the call graph for it: #207).
     accessor_read: Cell<bool>,
+}
+
+/// JSX written as a choice's branch (rendered branches in the module documentation):
+/// an element or a fragment, through parentheses and TypeScript's wrappers.
+fn rendered_branch(branch: &Expression<'_>) -> bool {
+    matches!(
+        strip(branch),
+        Expression::JSXElement(_) | Expression::JSXFragment(_)
+    )
 }
 
 /// The body of a derived function (see the module documentation): an arrow with no parameter,
@@ -1697,6 +1739,30 @@ impl Walk<'_> {
             }
             lists.extend(blocks.into_iter().rev().map(<[Statement<'a>]>::iter));
         }
+        // What a call of each derived function whose body is a choice holds
+        // ([`Captures::derived`]): each body decided once, here or by a `const` that calls it.
+        for (&function, &body) in &bodies {
+            solid_kernel::work::tick();
+            if !matches!(
+                strip(body),
+                Expression::ConditionalExpression(_) | Expression::LogicalExpression(_)
+            ) || !self.stable(function)
+            {
+                continue;
+            }
+            let snapshot = match decided.remove(&function) {
+                Some((snapshot, _)) => snapshot,
+                None => {
+                    self.why.set(None);
+                    let snapshot = self.whole(body);
+                    self.why.set(None);
+                    snapshot
+                }
+            };
+            if let Some(snapshot) = snapshot {
+                self.derived.insert(function, snapshot);
+            }
+        }
     }
 
     /// The snapshots found since `before` (one declarator's) take its [`Typed`].
@@ -1770,6 +1836,7 @@ impl Walk<'_> {
                 folded: snapshot.folded,
                 granted: snapshot.granted,
                 props: snapshot.props.clone(),
+                rendered: snapshot.rendered,
                 never: None,
             },
         ));
@@ -1940,6 +2007,7 @@ impl Walk<'_> {
                         folded: false,
                         granted: false,
                         props: None,
+                        rendered: false,
                         never: None,
                     },
                 )),
@@ -2281,6 +2349,8 @@ impl Walk<'_> {
         let mut declined: Option<Unproven> = None;
         // Every read a member of a props object, on any branch: each one, object and key.
         let mut props: Option<Vec<(SymbolId, CompactStr)>> = Some(Vec::new());
+        // A choice's branch is JSX ([`Snapshot::rendered`]).
+        let mut rendered = false;
         // (expression, evaluated only on a branch that may not run)
         let mut stack: Vec<(&Expression<'_>, bool)> = vec![(init, false)];
         while let Some((expression, conditional)) = stack.pop() {
@@ -2320,7 +2390,12 @@ impl Walk<'_> {
                                 LogicalOperator::Coalesce => held.nullish,
                             });
                     foldable.set(foldable.get() || runs);
-                    stack.push((&logical.right, conditional || !(folded && runs)));
+                    // A rendered branch reads nothing once: not walked.
+                    if rendered_branch(&logical.right) {
+                        rendered = true;
+                    } else {
+                        stack.push((&logical.right, conditional || !(folded && runs)));
+                    }
                     stack.push((&logical.left, conditional));
                 }
                 Expression::ConditionalExpression(choice) => {
@@ -2330,8 +2405,16 @@ impl Walk<'_> {
                     let held = self.held(&choice.test).map(|held| held.truthy);
                     foldable.set(foldable.get() || held.is_some());
                     let held = held.filter(|_| folded);
-                    stack.push((&choice.alternate, conditional || held != Some(false)));
-                    stack.push((&choice.consequent, conditional || held != Some(true)));
+                    for (branch, selected) in [
+                        (&choice.alternate, Some(false)),
+                        (&choice.consequent, Some(true)),
+                    ] {
+                        if rendered_branch(branch) {
+                            rendered = true;
+                        } else {
+                            stack.push((branch, conditional || held != selected));
+                        }
+                    }
                     stack.push((&choice.test, conditional));
                 }
                 Expression::Identifier(identifier) => {
@@ -2457,6 +2540,7 @@ impl Walk<'_> {
             folded,
             granted: false,
             props: props.map(Arc::from),
+            rendered,
             never: None,
         })
     }
