@@ -373,6 +373,14 @@ S, against Solid 2.0.4's development build through `runner/dev_writes.cjs`, the 
 gates' probes: every reported write throws `REACTIVE_WRITE_IN_OWNED_SCOPE`, every table cell is
 read in the phase it says (while the element is built, on demand, never) and observed or not
 as it says, and every function `When::Now` runs only while its holder does);
+`tests/pure_writes_reach.rs`: the same rule's build premise (#105) through `runner/modes.cjs`
+(its `vite` flag replaces `import.meta.env.SSR`, `DEV` and `PROD` as Vite does): 98 marked
+writes (`isServer` branches, its namespace and a proven re-export, Vite's flags, sites and
+helpers on one side, aliases, getters, coercion, `switch`, labels, hoisting, data, and what
+may complete abruptly before a write: #105 review) in DOM,
+DOM-hydratable and SSR, production and development, and the rule under five hosts: every
+reported write throws in the client's development build, the server build and production
+never throw, and each probe's reports are the ones it declares;
 `tests/modes.rs`: the mode facts (FACTS.md M, `solid_semantic::modes`) against Solid 2.0.4
 through `runner/modes.cjs`: each probe compiled in DOM, DOM-hydratable and SSR mode, the
 clients run in jsdom on `@solidjs/web`'s browser entry, the server in Node on its server entry;

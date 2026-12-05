@@ -6,8 +6,10 @@
 // compiled by this compiler: `client` in DOM mode, `hydrate` in DOM mode with `hydratable`,
 // `server` in SSR mode; `env` is `production` or `development`, the package condition and
 // `NODE_ENV` the three are bundled under (Solid's `dev.js` entries and its development checks
-// in the latter). Output (stdout): a JSON array of `{ key, env, client, hydrate, server,
-// errors }`, each build's list the names `m(name)` logged, in order.
+// in the latter); with `vite: true`, `import.meta.env.SSR`, `DEV` and `PROD` are replaced as
+// Vite replaces them (`SSR` true in the server build only, `DEV` in development). Output
+// (stdout): a JSON array of `{ key, env, client, hydrate, server, errors }`, each build's list
+// the names `m(name)` logged, in order.
 //
 // A probe that goes on after its module's evaluation (an `await`, a timer) sets
 // `globalThis.done` to a promise: the marks are read once it settles and one more task has run.
@@ -25,7 +27,7 @@ const { requireFromCompiler, compilerDir } = require("./paths.cjs");
 const esbuild = requireFromCompiler("esbuild");
 const { JSDOM } = requireFromCompiler("jsdom");
 
-async function bundle(code, platform, env) {
+async function bundle(code, platform, env, vite) {
   const result = await esbuild.build({
     stdin: { contents: code, resolveDir: compilerDir, sourcefile: "probe.ts", loader: "ts" },
     bundle: true,
@@ -37,7 +39,16 @@ async function bundle(code, platform, env) {
     // A probe may import a module outside the package (the review matrix's helpers).
     nodePaths: [require("path").join(compilerDir, "node_modules")],
     conditions: env === "development" ? ["development"] : [],
-    define: { "process.env.NODE_ENV": JSON.stringify(env) }
+    define: {
+      "process.env.NODE_ENV": JSON.stringify(env),
+      ...(vite
+        ? {
+            "import.meta.env.SSR": String(platform === "node"),
+            "import.meta.env.DEV": String(env === "development"),
+            "import.meta.env.PROD": String(env !== "development")
+          }
+        : {})
+    }
   });
   return result.outputFiles[0].text;
 }
@@ -103,9 +114,10 @@ async function run(testCase) {
   const env = testCase.env || "production";
   const out = { key: testCase.key, env, client: [], hydrate: [], server: [], errors: [] };
   try {
-    out.client = await runClient(await bundle(testCase.client, "browser", env), out.errors, "client");
-    out.hydrate = await runClient(await bundle(testCase.hydrate, "browser", env), out.errors, "hydrate");
-    out.server = await runServer(await bundle(testCase.server, "node", env), out.errors);
+    const vite = Boolean(testCase.vite);
+    out.client = await runClient(await bundle(testCase.client, "browser", env, vite), out.errors, "client");
+    out.hydrate = await runClient(await bundle(testCase.hydrate, "browser", env, vite), out.errors, "hydrate");
+    out.server = await runServer(await bundle(testCase.server, "node", env, vite), out.errors);
   } catch (error) {
     out.errors.push("bundle: " + (error && error.message || String(error)));
   }

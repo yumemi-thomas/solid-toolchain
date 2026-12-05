@@ -751,7 +751,11 @@ every one tested reported and not reported, every fix applied and re-checked):
   enclosing it (Solid's guard stands down during disposal), and no such site sits in the
   props or children of a component other than Solid's `Show`/`For`/`Switch`/`Match`
   (`Site::props`: getters the component may read in its cleanup); nothing in a module
-  referencing `onCleanup`. Nothing in a module mentioning `isServer` or `import.meta.env.SSR`. Report only.
+  referencing `onCleanup`. Only for the client build (#105): the host proves it loads the
+  module, and the mode facts (with C3's reach through calls) prove the write and a chain of
+  sites creating its scope `Run::Runs` there, with nothing before the write or the next site
+  that may complete abruptly there (a call not proven to return, a getter, a conversion, a
+  loop: #105 review); `Never` and every `Unknown` are silent. Report only.
   A light walk (a necessary condition, linear: JSX depth per function) gates building the call
   graph.
 - `solid/prefer-for`: `{items.map(item => <li />)}` as a JSX child that the compiler

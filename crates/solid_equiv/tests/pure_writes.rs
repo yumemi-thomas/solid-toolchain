@@ -3,8 +3,12 @@
 //! development build, the oracle the merge gates of #10 used (`gate-pr10.md` …
 //! `gate6-pr10.md`; production never throws): their probes, checked in.
 //!
-//! - **Writes.** Each probe module writes a signal as `__w("k"), setN(1), __ok("k")`; the
-//!   runner (`runner/dev_writes.cjs`) renders it under `createRoot`, flushes, runs its optional
+//! - **Writes.** Each probe module writes a signal as `__w("k"), setN(1), __ok("k")`, made
+//!   flags of the module before it is checked and run ([`flagged`]: `__w_k = 1, setN(1),
+//!   __ok_k = 1`, an assignment the rule proves completes normally, where a call of an outside
+//!   function would not be: #105 review) that its exported `__marks` returns; the
+//!   runner (`runner/dev_writes.cjs`) renders it under `createRoot` (in a `try` whose `catch`
+//!   logs what threw, so the module's evaluation completes and its marks are read), flushes, runs its optional
 //!   `after()`, disposes and flushes, with a foreign `lib.js` (`Wrapper`, `register`, `wrap`,
 //!   `box`/`drainBox`) that reads what it is given in its own cleanups. Every write the rule
 //!   reports throws `REACTIVE_WRITE_IN_OWNED_SCOPE` there (a hit with no ok); a silent one may
@@ -49,10 +53,14 @@ const Bye = () => {
 /// as the gates' modules did), and hands the runner its disposer.
 const FOOTER: &str = r#"
 let disposeRoot;
-createRoot((d) => {
-  disposeRoot = d;
-  return <App />;
-});
+try {
+  createRoot((d) => {
+    disposeRoot = d;
+    return <App />;
+  });
+} catch (error) {
+  console.error("render: " + (error && error.message || String(error)));
+}
 export const dispose = () => disposeRoot();
 "#;
 
@@ -445,13 +453,57 @@ const TABLE: &[(&str, &str, bool, &str, &str)] = &[
     ),
 ];
 
-/// The reports of the rule on `source`: the key of each reported write (the `__w("k")` the
+/// `source` with each marker `__w("k")` and `__ok("k")` made an assignment to a flag of the
+/// module (`__w_k = 1`), declared first, and an exported `__marks()` that returns the keys
+/// whose flags are set (`{ hits, oks }`), which the runner reads last.
+fn flagged(source: &str) -> String {
+    let mut out = source.to_owned();
+    let mut keys: Vec<String> = Vec::new();
+    for marker in ["__w", "__ok"] {
+        let open = format!("{marker}(\"");
+        while let Some(at) = out.find(&open) {
+            let start = at + open.len();
+            let end = out[start..].find("\")").expect("a marker's key") + start;
+            let key = out[start..end].to_owned();
+            out.replace_range(at..end + 2, &format!("{marker}_{key} = 1"));
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    let flags: String = keys
+        .iter()
+        .map(|key| format!("let __w_{key} = 0, __ok_{key} = 0;\n"))
+        .collect();
+    let marks: String = keys
+        .iter()
+        .map(|key| {
+            format!("if (__w_{key}) hits.push(\"{key}\"); if (__ok_{key}) oks.push(\"{key}\"); ")
+        })
+        .collect();
+    format!(
+        "{flags}{out}\nexport function __marks() {{ const hits = [], oks = []; {marks}return {{ hits, oks }}; }}\n"
+    )
+}
+
+/// The reports of the rule on `source`: the key of each reported write (the `__w_k` flag the
 /// write follows).
 fn reported(source: &str) -> Vec<String> {
     let allocator = Allocator::default();
     let document = Document::new(source, "probe.tsx");
     let module = solid_syntax::parse(&allocator, &document).expect("a probe parses");
-    let options = AnalysisOptions::default();
+    // A DOM compile's host: the client build's, the one the rule judges (#105).
+    let render = solid_semantic::host::RenderConfig {
+        build: Ok(solid_semantic::host::Build::Client),
+        ..solid_semantic::host::RenderConfig::UNKNOWN
+    };
+    let options = AnalysisOptions {
+        host: solid_semantic::host::Host {
+            render: &render,
+            ..solid_semantic::host::Host::default()
+        },
+        ..AnalysisOptions::default()
+    };
     let facts = solid_semantic::analyze(&module, solid_check::NEEDS, &options);
     let check = solid_check::rule("solid/no-write-in-pure-computation").expect("the rule");
     let diagnostics = solid_check::run(
@@ -465,8 +517,8 @@ fn reported(source: &str) -> Vec<String> {
         .iter()
         .map(|diagnostic| {
             let before = &source[..diagnostic.span.start as usize];
-            let at = before.rfind("__w(\"").expect("a marked write") + 5;
-            let end = source[at..].find('"').expect("a key") + at;
+            let at = before.rfind("__w_").expect("a marked write") + 4;
+            let end = source[at..].find(' ').expect("a key") + at;
             source[at..end].to_owned()
         })
         .collect()
@@ -539,7 +591,12 @@ fn run_dev(cases: &[(String, String)]) -> Vec<Ran> {
 fn reported_writes_throw_in_the_development_build() {
     let cases: Vec<(String, String)> = WRITES
         .iter()
-        .map(|(id, body)| ((*id).to_owned(), format!("{HEADER}{body}\n{FOOTER}")))
+        .map(|(id, body)| {
+            (
+                (*id).to_owned(),
+                flagged(&format!("{HEADER}{body}\n{FOOTER}")),
+            )
+        })
         .collect();
     let ran = run_dev(&cases);
     let (mut reports, mut threw_silent, mut ran_silent) = (0usize, 0usize, 0usize);
@@ -572,7 +629,10 @@ fn reported_writes_throw_in_the_development_build() {
         "pure writes: {reports} reported writes threw; silent: {ran_silent} ran, {threw_silent} threw (missed reports, allowed)"
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(reports >= 10, "{reports} reports");
+    // #105: a write the mode facts do not prove runs in the client build (a `Show`'s or a
+    // `Switch`'s children, a conditional's branch: runtime data to them) is silent; the
+    // controls are left.
+    assert!(reports >= 4, "{reports} reports");
     assert!(ran_silent >= 8, "{ran_silent} silent writes ran");
 }
 
@@ -708,10 +768,14 @@ const App = () => {
 const late = () => __t("late");
 export const after = () => { late(); button.dispatchEvent(new Event("scroll")); boundButton.dispatchEvent(new Event("scroll")); setN(1); demandLazy(); };
 let disposeRoot;
-createRoot((d) => {
-  disposeRoot = d;
-  return <App />;
-});
+try {
+  createRoot((d) => {
+    disposeRoot = d;
+    return <App />;
+  });
+} catch (error) {
+  console.error("render: " + (error && error.message || String(error)));
+}
 export const dispose = () => disposeRoot();
 __leave("module");
 "#;

@@ -8,8 +8,9 @@
 // Input (stdin): a JSON array of cases `{ key, probe }`, `probe` the compiled module (DOM,
 // `dev: true`), which imports `./lib.js` (below). Output (stdout): a JSON array of
 // `{ key, hits, oks, reads, trace, errors }`:
-//   hits   the keys `__w(key)` logged (a write about to run),
-//   oks    the keys `__ok(key)` logged (the write ran without throwing),
+//   hits   the keys `__w(key)` logged (a write about to run), and those a module's exported
+//          `__marks()` returns last (its writes marked with flags of its own),
+//   oks    the keys `__ok(key)` logged (the write ran without throwing), and `__marks()`'s,
 //   reads  `key@phase` for each `__r(key)` (a prop getter the table's probes read), with
 //          `+tracked` when a computation observes the read (`getObserver()`),
 //   trace  `key@phase|holders` for each `__t(key)` (a function that ran), `holders` the
@@ -80,6 +81,7 @@ const step = (name, fn) => {
 };
 // A write probe renders itself (its \`App\` is a tag of its own module) and exports its
 // disposer; a table probe exports \`App\`, rendered here.
+window.__marks = probe.__marks;
 let dispose = probe.dispose;
 if (!dispose && probe.App) {
   step("render", () => { createRoot((d) => { dispose = d; return createComponent(probe.App, {}); }); });
@@ -152,6 +154,15 @@ async function run(testCase) {
   }
   // Let queued microtasks and the probe's timers settle.
   await new Promise((resolve) => setTimeout(resolve, 20));
+  if (typeof window.__marks === "function") {
+    try {
+      const marks = window.__marks();
+      out.hits.push(...marks.hits);
+      out.oks.push(...marks.oks);
+    } catch (error) {
+      out.errors.push("marks: " + (error && error.message || String(error)));
+    }
+  }
   window.close();
   return out;
 }
