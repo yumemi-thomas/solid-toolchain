@@ -40,7 +40,19 @@
 //!   reason);
 //! - a read inside a nested function or class (whether and when it runs is the callee's), in
 //!   the function's parameters (a default runs only without an argument), in JSX (the
-//!   renderer's), `typeof document` (no lookup throws);
+//!   renderer's), `typeof document` (no lookup throws). One callback is followed (#88, fact
+//!   C4): where the body's first evaluation not proven to complete is the method read of
+//!   `[…].m(fn)`, an array literal written in place with at least one element and no spread
+//!   or hole, `m` one of `forEach`, `map`, `some`, `every`, `find`, `findIndex`, `findLast`,
+//!   `findLastIndex` or `flatMap` (each calls its callback for an element of a non-empty dense
+//!   array before anything else can stop it), given exactly `fn`, a function literal the call
+//!   facts say runs now (`Calls::when`: `When::Now` with no site, an array method's callback on
+//!   an array the realm made) whose parameters are plain names: the read is reported when it is
+//!   `fn`'s body's first evaluation not proven to complete. This rests on the call facts' core
+//!   premise, the realm's array methods intact (not the effects oracle's, which judges every
+//!   member read); `filter` is left out, a built-in the constants already refuse to fold through
+//!   (`Why::Builtins`, sol-pr76 §3), and so are `reduce`, `reduceRight`, `sort` and `toSorted`,
+//!   which call nothing for a one-element array;
 //! - a module-level directive (its exports are the server functions; not followed), a
 //!   generator (its body runs when iterated);
 //! - a module that may install the global itself: one that references `global`, `globalThis`
@@ -59,12 +71,16 @@
 //! `Ask::Rejected` on those codes at the token), so only where TypeScript is known to accept the
 //! token, or does not check the file at all. With no type layer and a file it may check, nothing.
 
-use oxc_ast::ast::{ArrowFunctionExpression, Function, ImportExpression};
+use oxc_ast::ast::{
+    ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, BindingPattern,
+    CallExpression, Class, Expression, Function, FunctionBody, ImportExpression,
+};
 use oxc_ast_visit::{Visit, walk};
 use oxc_syntax::node::NodeId;
 use oxc_syntax::scope::ScopeFlags;
 use solid_kernel::Span;
 use solid_semantic::Needs;
+use solid_semantic::calls::{Calls, When};
 use solid_semantic::effects::{Ask, Builds, Effect, Kind, Runs};
 use solid_semantic::host::{Known, Unbuilt, dom_installer};
 use solid_semantic::imports::Declarations;
@@ -146,6 +162,7 @@ impl Check for NoBrowserGlobalsInServerFunction {
             let mut find = Find {
                 sites,
                 effects: cx.effects(),
+                calls: cx.calls(),
                 reads: Vec::new(),
                 dynamic_import: false,
             };
@@ -183,31 +200,168 @@ const ASK: Ask = Ask {
 };
 
 /// One walk of the module: each extracted function's body asked for its first evaluation not
-/// proven to complete normally ([`CheckCx::effects`]), kept when it is a `document` read.
+/// proven to complete normally ([`CheckCx::effects`]), kept when it is a `document` read (or
+/// the method read of an array callback that runs now, whose body's first is: [`callback`]).
 struct Find<'p, 'r, 'c, 'a> {
     /// The pass's sites, sorted.
     sites: &'p [NodeId],
     effects: crate::Effects<'r, 'c, 'a>,
+    calls: &'p Calls,
     reads: Vec<Span>,
     /// The module calls `import()` (it may load a shim).
     dynamic_import: bool,
 }
 
 impl Find<'_, '_, '_, '_> {
-    fn site<'a>(&mut self, node: NodeId, body: Option<&'a oxc_ast::ast::FunctionBody<'a>>) {
+    fn site<'a>(&mut self, node: NodeId, body: Option<&'a FunctionBody<'a>>) {
         if self.sites.binary_search(&node).is_err() {
             return;
         }
-        if let Some(body) = body
-            && let Effect::Runs(Runs {
+        let Some(body) = body else {
+            return;
+        };
+        match self.effects.body(ASK, body) {
+            Effect::Runs(Runs {
                 span,
                 kind: Kind::Global(name),
-            }) = self.effects.body(ASK, body)
-            && name == GLOBAL
-        {
-            self.reads.push(span);
+            }) if name == GLOBAL => self.reads.push(span),
+            Effect::Runs(Runs {
+                span,
+                kind: Kind::Getter,
+            }) => {
+                let mut search = MethodCall {
+                    getter: span,
+                    calls: self.calls,
+                    effects: &self.effects,
+                    done: false,
+                    read: None,
+                };
+                search.visit_function_body(body);
+                self.reads.extend(search.read);
+            }
+            _ => {}
         }
     }
+}
+
+/// The array methods that call their callback for some element of a non-empty dense array
+/// before anything else they do can stop them (see the module documentation).
+const CALLING: [&str; 9] = [
+    "every",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flatMap",
+    "forEach",
+    "map",
+    "some",
+];
+
+/// A callback's body: a block, or an arrow's expression.
+enum Body<'b, 'a> {
+    Block(&'b FunctionBody<'a>),
+    Expression(&'b Expression<'a>),
+}
+
+/// The callback of `[…].m(fn)` when that call surely runs it (see the module documentation):
+/// a function literal [`Calls::when`] says runs now, with no site, whose parameters bind plain
+/// names; its body.
+fn callback<'b, 'a>(call: &'b CallExpression<'a>, calls: &Calls) -> Option<Body<'b, 'a>> {
+    let Expression::StaticMemberExpression(member) = &call.callee else {
+        return None;
+    };
+    let Expression::ArrayExpression(array) = member.object.without_parentheses() else {
+        return None;
+    };
+    let dense = !array.elements.is_empty()
+        && array.elements.iter().all(|element| {
+            !matches!(
+                element,
+                ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_)
+            )
+        });
+    if call.optional
+        || member.optional
+        || !dense
+        || !CALLING.contains(&member.property.name.as_str())
+    {
+        return None;
+    }
+    let [argument] = call.arguments.as_slice() else {
+        return None;
+    };
+    let (node, parameters, body) = match argument.as_expression()?.without_parentheses() {
+        Expression::ArrowFunctionExpression(arrow) => (
+            arrow.node_id(),
+            &arrow.params,
+            match &arrow.body {
+                ArrowFunctionBody::FunctionBody(body) => Body::Block(body),
+                body => Body::Expression(body.as_expression()?),
+            },
+        ),
+        Expression::FunctionExpression(function) => (
+            function.node_id(),
+            &function.params,
+            Body::Block(function.body.as_deref()?),
+        ),
+        _ => return None,
+    };
+    let function = calls.function(node)?;
+    let plain = parameters.rest.is_none()
+        && parameters.items.iter().all(|item| {
+            item.initializer.is_none()
+                && matches!(item.pattern, BindingPattern::BindingIdentifier(_))
+        });
+    (plain && calls.when(function) == When::Now && calls.sites(function).is_empty()).then_some(body)
+}
+
+/// The call whose callee is the member read at `getter`, in a body's own code (nested
+/// functions and classes are not entered: the body's first evaluation is its own), and the
+/// `document` read its callback's body evaluates first ([`callback`]).
+struct MethodCall<'p, 'r, 'c, 'a> {
+    getter: Span,
+    calls: &'p Calls,
+    effects: &'p crate::Effects<'r, 'c, 'a>,
+    done: bool,
+    read: Option<Span>,
+}
+
+impl<'a> Visit<'a> for MethodCall<'_, '_, '_, '_> {
+    fn enter_node(&mut self, _: oxc_ast::AstKind<'a>) {
+        solid_kernel::work::tick();
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if self.done {
+            return;
+        }
+        if let Expression::StaticMemberExpression(member) = &call.callee
+            && member.span == self.getter
+        {
+            self.done = true;
+            if let Some(body) = callback(call, self.calls)
+                && let Effect::Runs(Runs {
+                    span,
+                    kind: Kind::Global(name),
+                }) = match body {
+                    Body::Block(body) => self.effects.body(ASK, body),
+                    Body::Expression(expression) => self.effects.expression(ASK, expression),
+                }
+                && name == GLOBAL
+            {
+                self.read = Some(span);
+            }
+            return;
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+
+    fn visit_class(&mut self, _: &Class<'a>) {}
 }
 
 impl<'a> Visit<'a> for Find<'_, '_, '_, '_> {

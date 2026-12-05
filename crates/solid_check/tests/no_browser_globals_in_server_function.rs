@@ -162,7 +162,7 @@ export async function f() { "use server"; if (isServer) return 1; return documen
         r#"export async function f() { "use server"; var x = document; var document = 1; return x; }"#,
         r#"declare const document: any; export async function f() { "use server"; return document; }"#,
         // Nested functions, classes, `try`, parameters.
-        r#"export async function f() { "use server"; return [1].map(() => document.title); }"#,
+        r#"export async function f() { "use server"; const g = () => document.title; return [1].map(g); }"#,
         r#"export async function f() { "use server"; return class { x = document.title; }; }"#,
         r#"export async function f() { "use server"; try { return document.title; } catch { return 1; } }"#,
         r#"export async function f() { "use server"; try { return 1; } finally { document.title; } }"#,
@@ -439,5 +439,127 @@ fn a_block_functions_name_read_outside_its_block_stops_the_walk() {
         r#"export async function f() { "use server"; { let x = 1; { function x() {} } } x; return document.title; }"#,
     ] {
         assert!(reported(source).is_empty(), "{source}");
+    }
+}
+
+/// #88, fact C4: an array method's callback that runs now (`Calls::when`), on a non-empty
+/// dense array literal, by a method that surely calls it, given only the callback: its body's
+/// first evaluation is the server function's next.
+#[test]
+fn array_callbacks_that_surely_run() {
+    for (source, read) in [
+        (
+            r#"export async function f() { "use server"; return [1].map(() => document.title); }"#,
+            true,
+        ),
+        (
+            r#"export async function f() { "use server"; [1, 2].forEach((x) => { document.title = x; }); }"#,
+            true,
+        ),
+        (
+            r#"export async function f() { "use server"; return ["a"].some(function (x) { return document.title === x; }); }"#,
+            true,
+        ),
+        (
+            r#"export async function f() { "use server"; return [0].find((x, i) => document.title); }"#,
+            true,
+        ),
+        (
+            r#"export async function f() { "use server"; return [0].findLast(() => document.title); }"#,
+            true,
+        ),
+        (
+            r#"export async function f() { "use server"; return [[1]].flatMap(() => document.title); }"#,
+            true,
+        ),
+        (
+            r#"export async function f() { "use server"; const a = 1; return ([a]).every(() => document.body); }"#,
+            true,
+        ),
+        // The callback may not run, or not first.
+        (
+            r#"export async function f() { "use server"; return [].map(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [, 1].map(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f(xs) { "use server"; return [...xs].map(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1].reduce(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1].sort(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1].filter(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1].map(() => document.title, null); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1].map(([x]) => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1].map((x = 1) => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1].map(async () => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1]?.map(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1].map(() => { log(); return document.title; }); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return [1].map(() => [2].map(() => document.title)); }"#,
+            false,
+        ),
+        // The receiver may not be the realm's array, or is no literal here.
+        (
+            r#"export async function f() { "use server"; const xs = [1]; return xs.map(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"class L extends Array {} export async function f() { "use server"; return new L(1).map(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f(xs) { "use server"; return xs.map(() => document.title); }"#,
+            false,
+        ),
+        (
+            r#"export async function f() { "use server"; return Array.from([1], () => document.title); }"#,
+            false,
+        ),
+        // Not the body's first evaluation.
+        (
+            r#"export async function f(o) { "use server"; o.x; return [1].map(() => document.title); }"#,
+            false,
+        ),
+    ] {
+        assert_eq!(
+            reported(source),
+            if read {
+                vec!["document"]
+            } else {
+                Vec::<&str>::new()
+            },
+            "{source}"
+        );
     }
 }

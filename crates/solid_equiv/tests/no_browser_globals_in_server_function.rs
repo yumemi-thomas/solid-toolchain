@@ -7,7 +7,9 @@
 //! Every probe the rule reports must throw `ReferenceError: document is not defined` in every
 //! run; every probe it leaves alone that the review (sol-pr21 P1) found reported must run
 //! without that error; every probe whose read follows a prefix that never completes (#88) must
-//! end another way (a rejection, the helper's error, a TDZ error). Probes are unchecked (`// @ts-nocheck`): TypeScript is the gate's
+//! end another way (a rejection, the helper's error, a TDZ error). The array-callback probes
+//! (#88, fact C4) use none of the built-ins the replaced run swaps (`Array.prototype.filter` is
+//! one, which the rule leaves out). Probes are unchecked (`// @ts-nocheck`): TypeScript is the gate's
 //! (`solid_check`'s tests).
 //!
 //! Needs Node and `pnpm install`, like the harness's other tests.
@@ -44,6 +46,14 @@ export async function f() { "use server"; if (!isServer) return 1; return docume
     r#"export async function f(x) { "use server"; const a = 1, b = [a, "x", x]; let c; var d = { k: b, m() {} }; void c; !d; function g() {} const h = () => g(); return document.title; }"#,
     r#"export async function f() { "use server"; const log = (v) => v; return log(document.title); }"#,
     r#"export async function f() { "use server"; const t = document.title; document.body; return document.cookie; }"#,
+    // #88, fact C4: an array method's callback that runs now, on a non-empty dense literal.
+    r#"export async function f() { "use server"; return [1].map(() => document.title); }"#,
+    r#"export async function f() { "use server"; [1, 2].forEach((x) => { document.title = x; }); return 1; }"#,
+    r#"export async function f() { "use server"; return ["a"].some(function (x) { return document.title === x; }); }"#,
+    r#"export async function f() { "use server"; return [0].find((x, i) => document.title); }"#,
+    r#"export async function f() { "use server"; return [0].findLast(() => document.title); }"#,
+    r#"export async function f() { "use server"; return [[1]].flatMap(() => document.title); }"#,
+    r#"export async function f() { "use server"; const a = 1; return ([a]).every(() => document.body); }"#,
 ];
 
 /// Probes the rule leaves alone whose `document` read never runs (#88: a prefix that never
@@ -94,6 +104,12 @@ export async function f() { "use server"; return document.title; }"#,
     r#"function install(o) { o.document = { title: "t" }; } install(global);
 export async function f() { "use server"; return document.title; }"#,
     r#"export async function f() { "use server"; Object.defineProperty(global, "document", { value: { title: "t" }, configurable: true, writable: true }); return document.title; }"#,
+    // #88, fact C4: the callback never runs, or the method is not the realm's array's.
+    r#"export async function f() { "use server"; return [].map(() => document.title); }"#,
+    r#"export async function f() { "use server"; return [1].reduce(() => document.title); }"#,
+    r#"export async function f() { "use server"; return [1].sort(() => document.title); }"#,
+    r#"class Rows extends Array { map() { return []; } }
+export async function f() { "use server"; return new Rows(1).map(() => document.title); }"#,
 ];
 
 /// The rule on `source`, unchecked, under a DOM compile with the default directive.
