@@ -30,12 +30,20 @@
 //!   (`state.count = 1`, `state[key]++`, `delete state.flag`): the root is always the proxy.
 //!   Deeper paths are not reported: below the root a value may be raw (`{ shallow: true }`, a
 //!   `Date`, a `markRaw` value), where the write works.
-//! - **No setter can be open** (`Calls::runs`, `Calls::sites`): the write is in the own code of
-//!   a global timer's callback written in place (`Scheduled::Timer`: `setTimeout`,
-//!   `setInterval`, `requestAnimationFrame`, `requestIdleCallback`, `queueMicrotask`) that no
-//!   site of the module calls (not even itself), in a module that writes none of those globals
-//!   and names no global object (`globalThis`, `window`, `self`, `global`, `frames`, `top`):
-//!   otherwise a replaced timer may run the callback synchronously, inside a setter.
+//! - **No setter can be open** (`Calls::when`, `Calls::sites`): the write is in the own code of
+//!   a global timer's callback (`Scheduled::Timer`: `setTimeout`, `setInterval`,
+//!   `requestAnimationFrame`, `requestIdleCallback`) that no site of the module calls (not even
+//!   itself), in a module that writes none of those globals (nor `queueMicrotask`) and names no
+//!   global object (`globalThis`, `window`, `self`, `global`, `frames`, `top`): otherwise a
+//!   replaced timer may run the callback synchronously, inside a setter. The callback is
+//!   written in place, or (fact C4) a `const` function used nowhere but as the timer's first
+//!   argument, registered where it is declared (`const tick = () => …; setTimeout(tick)`).
+//!   Or the write is in the own code of an array method's callback (fact C4: `When::Now` with
+//!   no site: a literal given to `forEach`, `map`, … of an array the realm made, outside JSX),
+//!   which runs only while the function whose code calls the method runs, and that function
+//!   is decided the same way (#83): `setTimeout(() => items.forEach((i) => { state.n = i }))`.
+//!   A setter's callback is never walked through (its site is the setter's call), so an array
+//!   callback inside one stays silent.
 //!   A native event handler is never one: code may dispatch synchronously
 //!   (`form.requestSubmit()`, `el.click()`) inside a setter's callback, where the handler's
 //!   write lands, and the call facts do not know every such call.
@@ -67,7 +75,7 @@ use oxc_syntax::node::NodeId;
 use rustc_hash::{FxHashMap, FxHashSet};
 use solid_kernel::Span;
 use solid_semantic::Needs;
-use solid_semantic::calls::{Scheduled, SolidPrimitive, TIMERS, Tracked, When};
+use solid_semantic::calls::{FnId, Scheduled, SolidPrimitive, TIMERS, Tracked, When};
 use solid_semantic::host::Build;
 
 use crate::{Check, CheckCx};
@@ -90,7 +98,7 @@ impl Check for NoStoreMutationOutsideSetter {
     }
 
     fn description(&self) -> &'static str {
-        "a write to a Solid store's read proxy (`state.key = value`, `delete state.key`) in a client timer's callback, where no setter is open and Solid 2 ignores it (only where TypeScript accepts the write)"
+        "a write to a Solid store's read proxy (`state.key = value`, `delete state.key`) in a client timer's callback (or an array method's callback it runs), where no setter is open and Solid 2 ignores it (only where TypeScript accepts the write)"
     }
 
     fn needs(&self) -> Needs {
@@ -216,10 +224,19 @@ fn fresh(root: Option<&Argument<'_>>) -> bool {
 /// (see the module documentation).
 fn outside_every_setter(cx: &CheckCx<'_, '_>, target: Span) -> bool {
     let calls = cx.calls();
-    let function = calls.enclosing(target.start);
+    let mut function = calls.enclosing(target.start);
+    // An array method's callback (`Now` with no site) runs only while the function whose own
+    // code calls the method runs: that function decides.
+    while function != FnId::MODULE
+        && calls.when(function) == When::Now
+        && calls.sites(function).is_empty()
+        && let Some(holder) = calls.get(function).parent
+    {
+        function = holder;
+    }
     calls.sites(function).is_empty()
         && !calls.get(function).deferred
-        && calls.runs(function).when == When::Scheduled(Scheduled::Timer)
+        && calls.when(function) == When::Scheduled(Scheduled::Timer)
 }
 
 /// The depth-one writes to a store binding: their targets' spans, in source order.

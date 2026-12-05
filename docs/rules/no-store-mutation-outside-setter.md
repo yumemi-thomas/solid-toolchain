@@ -20,6 +20,9 @@ queueMicrotask(() => { delete state.flag; });                // reported in the 
 setTimeout(() => setState((s) => { s.count++; }));           // fine: the draft
 setTimeout(() => setState(() => { state.count++; }));        // fine: inside the setter
 setTimeout(() => { state.user.name = "b"; });                // silent: below the root
+setTimeout(() => [1, 2].forEach((n) => { state.count = n; })); // reported: the array callback runs in the timer
+const tick = () => { state.count = 1; };
+setTimeout(tick);                                            // reported: `tick` is only the timer's callback
 setTimeout(() => helper());                                  // silent: helper may run anywhere
 <button onClick={() => state.count++} />;                    // silent: a dispatch may be synchronous
 ```
@@ -44,13 +47,19 @@ setTimeout(() => helper());                                  // silent: helper m
   of that binding itself, one level deep. The root is always the proxy (a shallow store's
   too); below it a value may be raw (`{ shallow: true }`, a `Date`, `markRaw`), where a write
   works, so deeper paths are not reported.
-- **No setter can be open**: the write is in the own code of a timer's callback written in
-  place (`Scheduled::Timer`: `setTimeout`, `setInterval`, `requestAnimationFrame`,
-  `requestIdleCallback`, `queueMicrotask`; `Calls::runs`) that no site of the module calls
-  (`Calls::sites` empty), not `async` nor a generator, in a module that writes none of those
-  globals and names no global object (`globalThis`, `window`, `self`, `global`, `frames`,
-  `top`): a replaced timer (`globalThis.setTimeout = fn => fn()`) may run the callback
-  synchronously inside a setter.
+- **No setter can be open**: the write is in the own code of a timer's callback
+  (`Scheduled::Timer`: `setTimeout`, `setInterval`, `requestAnimationFrame`,
+  `requestIdleCallback`; `Calls::when`) that no site of the module calls (`Calls::sites`
+  empty), not `async` nor a generator, in a module that writes none of those globals (nor
+  `queueMicrotask`) and names no global object (`globalThis`, `window`, `self`, `global`,
+  `frames`, `top`): a replaced timer (`globalThis.setTimeout = fn => fn()`) may run the callback
+  synchronously inside a setter. The callback is written in place, or (fact C4, #83) a `const`
+  function used nowhere but as the timer's first argument, registered in the function it is
+  declared in. Or the write is in an array method's callback the timer's own code runs (fact
+  C4, `When::Now` with no site: a literal given to `forEach`, `map`, … of an array the realm
+  made by provenance, a literal or a `const` built so and left alone, outside JSX), nested to
+  any depth: it runs only while the timer's callback does. A setter's callback is never walked
+  through, so an array callback inside one stays silent.
 
   A setter's callback, a projection's function, a draft parameter, and every helper a callback
   may call are never these: **the draft write stays silent**.
@@ -73,7 +82,8 @@ reported. `solid_equiv/tests/store_writes.rs` runs both.
 Deeper paths (`state.user.name = 1`, `state.list.push(1)`), aliases (`const s = state`),
 `Object.assign`/`Reflect.set`/destructuring targets, `as` casts on the receiver, every event
 handler, a root that is not a fresh literal, timers in a module that may replace them, every
-compile host's module, functions a timer calls, nested callbacks, effects, cleanups, component bodies, the
+compile host's module, functions a timer calls (but a `const` passed by name only to it), callbacks
+other than an array method's on an array the realm made, effects, cleanups, component bodies, the
 module body, timers outside a known client build, a store reached through props or an import,
 and every write in a checked file with no type layer. Listed in the rule's follow-up issue.
 

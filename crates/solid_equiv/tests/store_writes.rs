@@ -11,6 +11,12 @@
 //! be a write the runtime ignored, with development's `STORE_WRITE_OUTSIDE_SETTER` warning, and
 //! every probe's report must be the declared one.
 //!
+//! Fact C4's shapes (#83) too: an array method's callback a timer's own code runs on an array
+//! the realm made, and a `const` timer callback passed by name, against a setter that runs the
+//! same callback, an array callback inside a setter, and an `Array` subclass whose `forEach`
+//! opens a setter. The rule is a client build's only (a server's store is a plain object), so
+//! no server or hydration run applies.
+//!
 //! Handlers are never reported: a handler dispatched synchronously inside a setter's callback
 //! (`setState(() => button.click())`, `form.requestSubmit()`) runs inside it, and its write
 //! lands there. Nor is a `markRaw` root, or a timer the module may replace.
@@ -260,6 +266,99 @@ export const App = () => <p />;
 export const result = () => state.n;"#,
         reported: false,
         value: "1",
+        landed: true,
+    },
+    // Fact C4 (#83): an array method's callback a timer runs, and a timer's callback passed
+    // by name.
+    Probe {
+        name: "a timer's array callback",
+        source: r#"import { createStore } from "solid-js";
+const [state] = createStore({ count: 0 });
+setTimeout(() => { [1, 2].forEach((n) => { state.count += n; }); });
+export const App = () => <p />;
+export const result = () => state.count;"#,
+        reported: true,
+        value: "0",
+        landed: false,
+    },
+    Probe {
+        name: "a timer's nested array callbacks on a const array",
+        source: r#"import { createStore } from "solid-js";
+const [state] = createStore({ count: 0 });
+setTimeout(() => { const rows = [[1], [2]]; rows.forEach(() => [3, 4].map((n) => { state.count = n; })); });
+export const App = () => <p />;
+export const result = () => state.count;"#,
+        reported: true,
+        value: "0",
+        landed: false,
+    },
+    Probe {
+        name: "a timer's array callback over a store's keys",
+        source: r#"import { createStore } from "solid-js";
+const [state] = createStore({ count: 0 });
+setTimeout(() => Object.keys(state).forEach(() => { state.count = 6; }));
+export const App = () => <p />;
+export const result = () => state.count;"#,
+        reported: true,
+        value: "0",
+        landed: false,
+    },
+    Probe {
+        name: "a timer's callback by name",
+        source: r#"import { createStore } from "solid-js";
+const [state] = createStore({ count: 0 });
+const tick = () => { state.count = 5; };
+setTimeout(tick);
+export const App = () => <p />;
+export const result = () => state.count;"#,
+        reported: true,
+        value: "0",
+        landed: false,
+    },
+    Probe {
+        name: "a click's timer callback by name",
+        source: r#"import { createStore } from "solid-js";
+const [state] = createStore({ count: 0 });
+export const App = () => <button data-probe onClick={() => { const tick = () => { state.count = 7; }; setTimeout(tick); }} />;
+export const result = () => state.count;"#,
+        reported: true,
+        value: "0",
+        landed: false,
+    },
+    // Silent: an array callback inside the setter, a by-name callback the setter also runs.
+    Probe {
+        name: "an array callback inside the setter inside a timer",
+        source: r#"import { createStore } from "solid-js";
+const [state, setState] = createStore({ count: 0 });
+setTimeout(() => setState(() => { [1, 2].forEach((n) => { state.count += n; }); }));
+export const App = () => <p />;
+export const result = () => state.count;"#,
+        reported: false,
+        value: "3",
+        landed: true,
+    },
+    Probe {
+        name: "a by-name callback the setter also runs",
+        source: r#"import { createStore } from "solid-js";
+const [state, setState] = createStore({ count: 0 });
+const tick = () => { state.count = 8; };
+setTimeout(tick);
+export const App = () => <button data-probe onClick={() => setState(tick)} />;
+export const result = () => state.count;"#,
+        reported: false,
+        value: "8",
+        landed: true,
+    },
+    Probe {
+        name: "a subclass whose forEach runs inside the setter",
+        source: r#"import { createStore } from "solid-js";
+const [state, setState] = createStore({ count: 0 });
+class Rows extends Array { forEach(f) { setState(() => { f(1); }); } }
+setTimeout(() => { new Rows(1).forEach((n) => { state.count = 9; }); });
+export const App = () => <p />;
+export const result = () => state.count;"#,
+        reported: false,
+        value: "9",
         landed: true,
     },
     // Silent: the write lands.
