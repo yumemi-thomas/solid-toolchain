@@ -28,31 +28,47 @@
 //!     passing a constant or a value the compiler writes plain, or a direct call or a row
 //!     callback over constant data; the parameter the component's only props object, never
 //!     written nor handed on; asked last, of a read about to be reported).
-//! - **Not read before**: Solid tracks the source, not the name, so the code before the
-//!   `await` (the statements before it and the awaited statement, up to the `await`) must not
-//!   possibly read it, under any name. The effects oracle ([`CheckCx::effects`], every build,
-//!   a resuming `await` not counted) answers what that code runs; it accepts only these steps
-//!   (`Oracle::allow`), and anything else it stops at silences the whole computation:
+//! - **Not read before**: Solid tracks the source, not the name, and a computation that reads a
+//!   source runs again when anything computed from it changes: so the code before the `await`
+//!   (the statements before it and the awaited statement, up to the `await`) must not possibly
+//!   read the source, under any name, nor a source the read is computed from. The effects
+//!   oracle ([`CheckCx::effects`], every build, a resuming `await` not counted) answers what
+//!   that code runs; it accepts only these steps (`Oracle::allow`), and anything else it stops
+//!   at silences the whole computation:
 //!   - the read of a binding it does not prove initialized (`Kind::Uninitialized`: it throws,
 //!     or reads the binding, which runs nothing): the binding is named, with the binding it
 //!     plainly aliases ([`Calls::canonical`](solid_semantic::Calls::canonical)), and a read
 //!     rooted at either is silent. An ambient one (`declare`) is a global's lookup, below;
 //!   - a call of a plain signal's accessor, by name or through a plain alias
-//!     ([`Calls::plain`](solid_semantic::Calls::plain)): it reads that signal alone, named as
-//!     above. A memo's, a derived or optimistic signal's, run code the module wrote;
+//!     ([`Calls::plain`](solid_semantic::Calls::plain)): it reads that signal and no other
+//!     source, named as above. A memo's, a derived or optimistic signal's, run code the
+//!     module wrote;
 //!   - code the module does not see: a global's lookup (`Kind::Global`: its accessor, if
 //!     any), and a call, `new`, tagged template or member read whose callee, tag or object is
-//!     rooted (through members and calls) at a global or an import;
+//!     rooted through members (never through a call's value: `f()()`, `createMemo(fn).call()`)
+//!     at a global or an import; never a call of a Solid primitive given a function in a role
+//!     but `runWithOwner`'s (`createMemo(fn)`, `createRoot(fn)`: Solid runs that function
+//!     without handing it out, so no escape shows its reads, and the memo made may be read
+//!     there: `createMemo(() => s())()` tracks `s`);
 //!   - the `await` itself, of such code's value (`await fetch(url)`, `await api.get()`):
 //!     resolving it reads its `then` (or a promise's `constructor`) at once, a getter of that
 //!     code's; its `then` runs later, from a microtask, untracked. An `await` of a primitive
 //!     literal runs nothing (the oracle's `Pure`); of anything else (a local object, an
 //!     accessor's value), a getter the module wrote may run: silent.
 //!
-//!   When code the module does not see may run, the source must not have escaped the module
-//!   ([`CheckCx::escaped`], `Calls::escaped_sources`: neither it nor a function whose code
-//!   reads it is passed, stored, returned, exported or handed to a component's props). Code
-//!   the module does not see reaches a source of it only through such an escape. `await
+//!   When that code calls an accessor or may run code the module does not see, it may track a
+//!   source, so only a plain signal's call after the `await` may still be reported: a memo's,
+//!   a derived signal's, a prop's (its render site's getter) or a store member's read may be
+//!   computed from the source it tracked (`const a = s(); await null; mm()` with `mm` a memo
+//!   over `s` is fresh).
+//!
+//!   When code the module does not see may run, the plain signal must not be reachable from
+//!   it: not escaped ([`CheckCx::escaped`], `Calls::escaped_sources`: neither it nor a function
+//!   whose code reads it is passed, stored, returned, exported or handed to a component's
+//!   props), and read by no memo such code may reach ([`CheckCx::feeds`]: a memo made in place
+//!   with no binding kept, or whose binding escapes, made in a function handed out, or read by
+//!   a memo or a component's props), but the computation's own function. Code the module does
+//!   not see reaches a source of it only through such an escape or such a memo. `await
 //!   fetch(url)` with nothing escaped is still reported.
 //!
 //!   The oracle walks the code before the `await` once, in evaluation order, and stops at its
@@ -122,14 +138,20 @@ pub(super) fn after_await(cx: &mut CheckCx<'_, '_>, call: &CallExpression<'_>) {
     if at + 1 == statements.len() || !plain(parameters) {
         return;
     }
-    let what = {
+    let (what, own) = {
         let Some(primitive) = cx.calls().primitive(call.node_id()) else {
             return;
         };
         if !primitive.proven {
             return;
         }
-        match primitive.primitive {
+        // The computation's own function: its own reads are the question.
+        let own = primitive
+            .callbacks
+            .iter()
+            .find(|(index, _)| *index == 0)
+            .map(|(_, id)| *id);
+        let what = match primitive.primitive {
             SolidPrimitive::CreateMemo => "memo",
             SolidPrimitive::CreateEffect | SolidPrimitive::CreateRenderEffect
                 if !primitive.spread && primitive.arity >= Some(2) =>
@@ -137,14 +159,20 @@ pub(super) fn after_await(cx: &mut CheckCx<'_, '_>, call: &CallExpression<'_>) {
                 "effect"
             }
             _ => return,
-        }
+        };
+        (what, own)
     };
     // The walks below recurse on the tree: only under the depth gate.
     if cx.depth().is_err() {
         return;
     }
     // What the code before the `await` may read a source through.
-    let Some(Prefix { named, foreign }) = prefix(cx, &statements[..=at]) else {
+    let Some(Prefix {
+        named,
+        subscribes,
+        foreign,
+    }) = prefix(cx, &statements[..=at])
+    else {
         return;
     };
     // The reads after it.
@@ -158,9 +186,15 @@ pub(super) fn after_await(cx: &mut CheckCx<'_, '_>, call: &CallExpression<'_>) {
     let found = reads.found;
     let mut reports = Vec::new();
     for read in found {
+        let root = cx.calls().canonical(read.root);
+        // A plain signal's accessor reads that signal alone; any other read (a memo's, a
+        // derived signal's, a prop's getter, a store's member) may be computed from a source
+        // the code before the `await` read, which the computation then tracks.
+        let plain = read.tracked == Tracked::Accessor && cx.calls().plain(root);
         if named.contains(&read.root)
-            || named.contains(&cx.calls().canonical(read.root))
-            || (foreign && cx.escaped(read.root))
+            || named.contains(&root)
+            || (subscribes && !plain)
+            || (foreign && (cx.escaped(read.root) || cx.feeds(read.root, own)))
             || !changes(cx, &read)
         {
             continue;
@@ -217,6 +251,9 @@ struct Prefix {
     /// The bindings it reads that the oracle does not prove initialized, and the plain signals
     /// it calls, each with the binding it aliases.
     named: FxHashSet<SymbolId>,
+    /// It may read a source: it calls a plain signal's accessor, or may run code the module
+    /// does not see.
+    subscribes: bool,
     /// It may run code the module does not see.
     foreign: bool,
 }
@@ -226,6 +263,7 @@ struct Prefix {
 /// stops at any other.
 fn prefix(cx: &CheckCx<'_, '_>, statements: &[Statement<'_>]) -> Option<Prefix> {
     let named = RefCell::new(FxHashSet::default());
+    let read = Cell::new(false);
     let foreign = Cell::new(false);
     let name = |symbol: SymbolId| {
         let mut named = named.borrow_mut();
@@ -261,8 +299,9 @@ fn prefix(cx: &CheckCx<'_, '_>, statements: &[Statement<'_>]) -> Option<Prefix> 
                 && let Some(accessor) = accessor(cx, expression)
             {
                 name(accessor);
+                read.set(true);
                 true
-            } else if foreign_root(cx, expression) {
+            } else if foreign_root(cx, expression) && !computes(cx, expression) {
                 foreign.set(true);
                 true
             } else {
@@ -291,6 +330,7 @@ fn prefix(cx: &CheckCx<'_, '_>, statements: &[Statement<'_>]) -> Option<Prefix> 
     }
     Some(Prefix {
         named: named.into_inner(),
+        subscribes: read.get() || foreign.get(),
         foreign: foreign.get(),
     })
 }
@@ -324,13 +364,29 @@ fn accessor(cx: &CheckCx<'_, '_>, call: &Expression<'_>) -> Option<SymbolId> {
         .then_some(symbol)
 }
 
-/// Whether `expression` is rooted, through members' objects, callees and tags, at a name that
-/// is a global or an import: what its step runs is code the module does not see. Not
-/// `arguments`, which no binding declares: inside a function it is that function's arguments
-/// (the computation's previous value, which the module made).
+/// Whether `expression` (a step: a call, `new`, tagged template or member read) is rooted,
+/// through members' objects, at a name that is a global or an import: what its step runs is
+/// code the module does not see. Not `arguments`, which no binding declares: inside a function
+/// it is that function's arguments (the computation's previous value, which the module made).
+/// Not through a call, `new` or tagged template below the step itself (`f(…)()`,
+/// `createMemo(fn).call()`): its value may be a source the module's code computes
+/// (`createMemo(() => s())()` reads the memo it creates, and so tracks `s`).
 fn foreign_root(cx: &CheckCx<'_, '_>, mut expression: &Expression<'_>) -> bool {
+    let mut top = true;
     loop {
         expression = expression.get_inner_expression();
+        if !top
+            && matches!(
+                expression,
+                Expression::CallExpression(_)
+                    | Expression::NewExpression(_)
+                    | Expression::TaggedTemplateExpression(_)
+                    | Expression::ChainExpression(_)
+            )
+        {
+            return false;
+        }
+        top = false;
         expression = match expression {
             Expression::Identifier(identifier) => {
                 return match symbol(cx, identifier) {
@@ -358,6 +414,29 @@ fn foreign_root(cx: &CheckCx<'_, '_>, mut expression: &Expression<'_>) -> bool {
             },
         };
     }
+}
+
+/// Whether the step `expression` is a call of a Solid primitive given a function literal in a
+/// role ([`SolidPrimitive::role`](solid_semantic::SolidPrimitive::role)) other than
+/// `runWithOwner`'s (run at once, untracked): a memo's or an effect's function, or a root's,
+/// which Solid runs without handing it out (so no escape shows its reads). A memo it creates
+/// may be read by whoever its value reaches (`api.use(createMemo(() => s()))`).
+fn computes(cx: &CheckCx<'_, '_>, expression: &Expression<'_>) -> bool {
+    let call = match expression {
+        Expression::CallExpression(call) => call,
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::CallExpression(call) => call,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    cx.calls()
+        .primitive(call.node_id())
+        .is_some_and(|primitive| {
+            primitive.callbacks.iter().any(|&(index, _)| {
+                primitive.primitive.role(index) != Some(solid_semantic::Role::WithOwner)
+            })
+        })
 }
 
 /// A source's read after the `await`, and what proves it changes.

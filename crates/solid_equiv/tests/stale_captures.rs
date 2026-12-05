@@ -1237,16 +1237,32 @@ globalThis.load = async () => "/api/" + globalThis.registered();"#,
         rule: Rule::Silent,
         runs: Runs::Same,
     },
+    // A foreign call before the `await`, nothing handed out: a plain signal after it is
+    // reported (the memo over it in the prelude is one nothing outside the module can read). A
+    // prop after it is not: code the module does not see may read a source the prop's getter
+    // reads (stale here, but recall the rule gives up).
     Moved {
         declare: r#"globalThis.load = async () => "/api/";"#,
         name: "after await: a foreign call before it, nothing handed out",
+        original: r#"const m = createMemo(async () => { const url = await globalThis.load(); return url + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { const v = s(); const url = await globalThis.load(); return url + v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Unfixed(AFTER_AWAIT_PHRASE),
+        runs: Runs::StaleFresh,
+    },
+    Moved {
+        declare: r#"globalThis.load = async () => "/api/";"#,
+        name: "after await: a foreign call before it, a prop after it (silent)",
         original: r#"const m = createMemo(async () => { const url = await globalThis.load(); return url + props.p; });
   createEffect(() => m(), (v) => { log("read " + v); });
   return <i />;"#,
         moved: r#"const m = createMemo(async () => { const v = props.p; const url = await globalThis.load(); return url + v; });
   createEffect(() => m(), (v) => { log("read " + v); });
   return <i />;"#,
-        rule: Rule::Unfixed(AFTER_AWAIT_PHRASE),
+        rule: Rule::Silent,
         runs: Runs::StaleFresh,
     },
     // A store's nested proxy handed out (opus-pr12-escaped F1): the code the module does not
@@ -1269,19 +1285,21 @@ globalThis.load = async () => "n" + globalThis.registered.length;"#,
         rule: Rule::Silent,
         runs: Runs::Same,
     },
+    // The proxy never handed out: stale, but a store's member after code the module does not
+    // see is silent (a member may be a getter over a source that code read).
     Moved {
         declare: r#"import { createStore as createListStore } from "solid-js";
 const [ls, setLs] = createListStore({ list: ["a"] });
 setTimeout(() => setLs((d) => { d.list.push("b"); }));
 globalThis.load = async () => "n";"#,
-        name: "after await: a foreign call before it, the store's proxy never handed out",
+        name: "after await: a foreign call before it, the store's proxy never handed out (silent)",
         original: r#"const m = createMemo(async () => { const u = await globalThis.load(); return u + ":" + (ls.list.length > 1 ? "NEW" : "OLD"); });
   createEffect(() => m(), (v) => { log("read " + v); });
   return <i />;"#,
         moved: r#"const m = createMemo(async () => { const v = ls.list.length > 1 ? "NEW" : "OLD"; const u = await globalThis.load(); return u + ":" + v; });
   createEffect(() => m(), (v) => { log("read " + v); });
   return <i />;"#,
-        rule: Rule::Unfixed(AFTER_AWAIT_PHRASE),
+        rule: Rule::Silent,
         runs: Runs::StaleFresh,
     },
     // Read by nothing before the `await` (the effects oracle, `CheckCx::effects`): the props
@@ -1364,6 +1382,265 @@ globalThis.thenable = { then(resolve) { if (!wrote) { wrote = true; setS("MID");
   createEffect(() => m(), (v) => { log("read " + v); });
   return <i />;"#,
         rule: Rule::Unfixed(AFTER_AWAIT_PHRASE),
+        runs: Runs::StaleFresh,
+    },
+    // A memo created and read in place before the `await` (the review's blocker): its function
+    // reads the signal, the computation reads the memo, so it tracks the signal and the read
+    // after the `await` is fresh. In every spelling of that read.
+    Moved {
+        declare: "",
+        name: "after await: a memo created and read before it (silent)",
+        original: r#"const m = createMemo(async () => { createMemo(() => s())(); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { createMemo(() => s())(); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: a memo created and read through `call` before it (silent)",
+        original: r#"const m = createMemo(async () => { createMemo(() => s()).call(); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { createMemo(() => s()).call(); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: a memo created and read through a sequence before it (silent)",
+        original: r#"const m = createMemo(async () => { (0, createMemo(() => s()))(); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { (0, createMemo(() => s()))(); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: an IIFE reads a memo it creates before it (silent)",
+        original: r#"const m = createMemo(async () => { (() => createMemo(() => s())())(); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { (() => createMemo(() => s())())(); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    // A source read before the `await`, and after it a memo or a prop computed from it (F1,
+    // F2, F4): the computation tracks the source, so it runs again when the read changes.
+    Moved {
+        declare: "",
+        name: "after await: the signal before it, a memo over it after (silent)",
+        original: r#"const m = createMemo(async () => { const a = s(); await null; return "m:" + mm(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { const a = s(); await null; return "m:" + mm(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: the signal before it, a prop computed from it after (silent)",
+        original: r#"const m = createMemo(async () => { const a = s(); await null; return "m:" + props.p; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { const a = s(); await null; return "m:" + props.p; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: the signal converted in the awaited call, a memo over it after (silent)",
+        original: r#"const m = createMemo(async () => { await Promise.resolve(String(s())); return "m:" + mm(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { await Promise.resolve(String(s())); return "m:" + mm(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "const alias = mm;",
+        name: "after await: the signal before it, a memo alias after (silent)",
+        original: r#"const m = createMemo(async () => { const a = s(); await null; return "m:" + alias(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { const a = s(); await null; return "m:" + alias(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: the signal before it, a prop of a merged props object after (silent)",
+        original: r#"const m = createMemo(async () => { const q = merge(props, { x: 1 }); const a = s(); await null; return "m:" + q.p; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { const q = merge(props, { x: 1 }); const a = s(); await null; return "m:" + q.p; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    // Code the module does not see reads, before the `await`, a memo over the signal (F7), a
+    // memo a function handed out creates, or a source a memo after the `await` is computed
+    // from: the computation tracks the signal.
+    Moved {
+        declare: "globalThis.peek = (f) => f();",
+        name: "after await: a global reads a memo over the signal before it (silent)",
+        original: r#"const m = createMemo(async () => { globalThis.peek(mm); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { globalThis.peek(mm); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "globalThis.peek = (f) => f();\nconst make = () => createMemo(() => s())();",
+        name: "after await: a global runs a function that creates and reads a memo over the signal (silent)",
+        original: r#"const m = createMemo(async () => { globalThis.peek(make); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { globalThis.peek(make); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "globalThis.peek = (f) => f();\nconst readS = () => s();",
+        name: "after await: a global reads the signal a memo after it is computed from (silent)",
+        original: r#"const m = createMemo(async () => { globalThis.peek(readS); await null; return "m:" + mm(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { globalThis.peek(readS); await null; return "m:" + mm(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "globalThis.peek = (f) => f();\nconst alias = mm;",
+        name: "after await: a global reads a memo alias before it (silent)",
+        original: r#"const m = createMemo(async () => { globalThis.peek(alias); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { globalThis.peek(alias); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    // The self-review's other shapes: the props spread before the `await` (every getter runs);
+    // a store's path, or the whole store, read before it.
+    Moved {
+        declare: "",
+        name: "after await: the props spread before it (silent)",
+        original: r#"const m = createMemo(async () => { const q = { ...props }; await null; return "m:" + props.p; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { const q = { ...props }; await null; return "m:" + props.p; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: the store's path read before it (silent)",
+        original: r#"const m = createMemo(async () => { const a = st.v; await null; return "m:" + st.v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { const a = st.v; await null; return "m:" + st.v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: the whole store read by a global before it (silent)",
+        original: r#"const m = createMemo(async () => { const a = JSON.stringify(st); await null; return "m:" + st.v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { const a = JSON.stringify(st); await null; return "m:" + st.v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::Fresh,
+    },
+    // Recall the rule gives up (silent, though stale): a read under `untrack` (its function is
+    // handed out), a root's function (Solid runs it without handing it out), a plain store's
+    // member after a signal read (a store's member may be a getter over it).
+    Moved {
+        declare: "",
+        name: "after await: read before it only under `untrack` (silent)",
+        original: r#"const m = createMemo(async () => { untrack(() => s()); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { untrack(() => s()); const v = s(); await null; return "m:" + v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::StaleFresh,
+    },
+    // The delta gate's lost rows (conformance hydration/diagnostics.spec.tsx): a signal made
+    // from a prop (not proven plain: the prop may be a function, a derived signal's) read after
+    // an `await` of a foreign call's value. Stale, and silent: the code before the `await` may
+    // track a source the signal is computed from.
+    Moved {
+        declare: "",
+        name: "after await: a signal made from a prop, after a foreign call's value (silent)",
+        original: r#"const [id, setId] = createSignal(props.p); setTimeout(() => setId("NEW"));
+  const m = createMemo(async () => { await Promise.resolve(); return "m:" + id(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const [id, setId] = createSignal(props.p); setTimeout(() => setId("NEW"));
+  const m = createMemo(async () => { const v = id(); await Promise.resolve(); return "m:" + v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::StaleFresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: the signal before it, a store's member after (silent)",
+        original: r#"const m = createMemo(async () => { const a = k(); await null; return "m:" + a + st.v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { const a = k(); const v = st.v; await null; return "m:" + a + v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
+        runs: Runs::StaleFresh,
+    },
+    Moved {
+        declare: "",
+        name: "after await: read before it only in a root's function (silent)",
+        original: r#"const m = createMemo(async () => { createRoot(() => s()); await null; return "m:" + s(); });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        moved: r#"const m = createMemo(async () => { createRoot(() => s()); const v = s(); await null; return "m:" + v; });
+  createEffect(() => m(), (v) => { log("read " + v); });
+  return <i />;"#,
+        rule: Rule::Silent,
         runs: Runs::StaleFresh,
     },
 ];

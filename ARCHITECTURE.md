@@ -843,10 +843,14 @@ every one tested reported and not reported, every fix applied and re-checked):
   (with its plain alias, `const get = s`: `Calls::canonical`; a read rooted at either is
   silent); a call of a plain signal's accessor (`Calls::plain`: a derived or optimistic
   signal's, a memo's, run code); code the module does not see (a global's lookup, a call, `new`,
-  tagged template or member read rooted at a global or an import, the `await` of such code's
+  tagged template or member read rooted at a global or an import through members only, not a
+  primitive call given a memo's, an effect's or a root's function; the `await` of such code's
   value), and then only when the source did not escape the module (it, or a function that reads
   it, is passed, stored, returned, exported or handed to a component's props; for a store, also
-  a member of it passed on, not only converted: a nested proxy; `Calls::escaped_sources`). Any
+  a member of it passed on, not only converted: a nested proxy; `Calls::escaped_sources`) and
+  feeds no memo such code may reach (`Escapes::feeds`). When that code calls an accessor or runs
+  code the module does not see, only a plain signal's call after the `await` may be reported: a
+  memo's, a prop's or a store's read may be computed from what it read. Any
   other step it stops at silences the computation: a call of the module's code (a derived
   function, a helper, a memo, a local object's method), a member read of a binding the module
   declares (a getter, a `merge`/`omit` props object's), of a store or the props (a getter a

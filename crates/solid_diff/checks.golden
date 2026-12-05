@@ -298,10 +298,6 @@ conformance/solid/packages/web/test/hydration/container-trace-hold-id-determinis
 conformance/solid/packages/web/test/hydration/container-trace-hold-interruption.spec.tsx:65:11 solid/no-unused-signal
 conformance/solid/packages/web/test/hydration/container-trace-hold-record-retention.spec.tsx:78:11 solid/no-unused-signal
 conformance/solid/packages/web/test/hydration/container-trace-hold-snapshot.spec.tsx:78:11 solid/no-unused-signal
-conformance/solid/packages/web/test/hydration/diagnostics.spec.tsx:246:13 solid/reactivity
-conformance/solid/packages/web/test/hydration/diagnostics.spec.tsx:246:51 solid/reactivity
-conformance/solid/packages/web/test/hydration/diagnostics.spec.tsx:307:13 solid/reactivity
-conformance/solid/packages/web/test/hydration/diagnostics.spec.tsx:307:51 solid/reactivity
 conformance/solid/packages/web/test/hydration/eager-jsx-falsy-show.spec.tsx:119:15 solid/no-unused-signal
 conformance/solid/packages/web/test/hydration/spread-innerhtml.spec.tsx:44:14 solid/self-closing-comp
 conformance/solid/packages/web/test/hydration/spread-innerhtml.spec.tsx:44:44 solid/style-prop

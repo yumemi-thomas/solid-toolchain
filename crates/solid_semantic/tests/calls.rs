@@ -3608,10 +3608,11 @@ export const v = [<For />, <When />, <Match />, <S.Show />, <S.Nope />, <Switch 
 /// The names of the sources `Calls::escaped_sources` lists for `source`, sorted.
 fn escaped(source: &str) -> Vec<String> {
     let facts = facts(source);
+    let escapes = facts.calls.escaped_sources(&facts.scoping);
     let mut names: Vec<String> = facts
-        .calls
-        .escaped_sources(&facts.scoping)
-        .into_iter()
+        .scoping
+        .symbol_ids()
+        .filter(|&symbol| escapes.escaped(symbol))
         .map(|symbol| facts.scoping.symbol_name(symbol).to_owned())
         .collect();
     names.sort();
@@ -3694,6 +3695,79 @@ fn escaped_sources_leave_the_module() {
             "{body}"
         );
     }
+}
+
+/// The names of the sources a memo's function that code outside the module may reach reads
+/// (`Escapes::feeds`, no function excepted), sorted.
+fn fed(source: &str) -> Vec<String> {
+    let facts = facts(source);
+    let escapes = facts.calls.escaped_sources(&facts.scoping);
+    let mut names: Vec<String> = facts
+        .scoping
+        .symbol_ids()
+        .filter(|&symbol| escapes.feeds(symbol, None))
+        .map(|symbol| facts.scoping.symbol_name(symbol).to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A memo's function is never handed out, but whoever reads the memo is subscribed to what its
+/// function read: the sources of the memos code outside the module may reach.
+#[test]
+fn escaped_sources_feed_reachable_memos() {
+    let cases: &[(&str, &[&str])] = &[
+        // A memo whose binding is kept, made where no code outside the module runs, read by
+        // no memo and no props: no reader outside. An effect: nothing reads it.
+        ("const m = createMemo(() => s() + t()); log(m());", &[]),
+        ("createEffect(() => s(), (v) => log(v));", &[]),
+        // Its binding handed out; made in place and handed out; made in a function handed out.
+        ("const m = createMemo(() => s()); register(m);", &["s"]),
+        ("register(createMemo(() => s()));", &["s"]),
+        (
+            "export function F() { const m = createMemo(() => s()); return m(); }",
+            &["s"],
+        ),
+        // Read by a memo (any memo: a superset); the reader, kept, does not feed its own.
+        (
+            "const m = createMemo(() => s()); const n = createMemo(() => m() + t());",
+            &["s"],
+        ),
+        // Through a helper its function calls.
+        (
+            "const h = () => s(); const m = createMemo(() => h()); register(m);",
+            &["s"],
+        ),
+        // Through a local component's props a reachable memo reads.
+        (
+            "const C = (p) => { const c = createMemo(() => p.v); register(c); return null; }; const el = <C v={t()} />;",
+            &["p", "t"],
+        ),
+        // Props passed to a component whose props parameter the module does not track: any
+        // reader (the escape shows it too).
+        (
+            "const m = createMemo(() => 1); const D = ({ v }) => v; const el = <D v={t()} />;",
+            &["t"],
+        ),
+    ];
+    for (body, expected) in cases {
+        let source = format!(
+            "{ESCAPE_PRELUDE}import {{ createEffect }} from 'solid-js';\nimport * as api from './ui';\n{body}"
+        );
+        assert_eq!(fed(&source), *expected, "{body}");
+    }
+    // The asking computation's own function is excepted: a memo whose function alone reads `s`.
+    let source = format!("{ESCAPE_PRELUDE}const m = createMemo(() => s()); register(m);");
+    let facts = facts(&source);
+    let escapes = facts.calls.escaped_sources(&facts.scoping);
+    let (own, _, _) = facts.calls.callbacks().next().unwrap();
+    let s = facts
+        .scoping
+        .symbol_ids()
+        .find(|&symbol| facts.scoping.symbol_name(symbol) == "s")
+        .unwrap();
+    assert!(escapes.feeds(s, None));
+    assert!(!escapes.feeds(s, Some(own)));
 }
 
 /// `Use` is kept for every value use of every binding: its size is pinned so that growth is a

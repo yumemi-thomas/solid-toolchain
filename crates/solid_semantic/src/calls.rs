@@ -814,6 +814,49 @@ pub enum Escape {
     Eval,
 }
 
+/// What code outside the module may reach of its sources ([`Calls::escaped_sources`]).
+#[derive(Clone, Debug, Default)]
+pub struct Escapes {
+    escaped: FxHashSet<SymbolId>,
+    fed: FxHashMap<SymbolId, Feeder>,
+}
+
+impl Escapes {
+    /// Whether code outside the module may read the source `symbol` (its binding, after
+    /// [`Calls::canonical`]) itself: it, or a function whose code reads it, leaves the module.
+    pub fn escaped(&self, symbol: SymbolId) -> bool {
+        self.escaped.contains(&symbol)
+    }
+
+    /// Whether a memo's function other than `except` reads the source `symbol` (its binding,
+    /// after [`Calls::canonical`]), or a component's props do: whoever reads that memo, or
+    /// those props, may be subscribed to it. `except` is the asking computation's own function
+    /// (its own reads are its question).
+    pub fn feeds(&self, symbol: SymbolId, except: Option<FnId>) -> bool {
+        match self.fed.get(&symbol) {
+            None => false,
+            Some(Feeder::Many) => true,
+            Some(Feeder::One(id)) => Some(*id) != except,
+        }
+    }
+}
+
+/// The memo functions that read a source ([`Escapes::feeds`]): one, or more than one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feeder {
+    One(FnId),
+    Many,
+}
+
+impl Feeder {
+    fn join(self, other: Feeder) -> Feeder {
+        match (self, other) {
+            (Feeder::One(a), Feeder::One(b)) if a == b => self,
+            _ => Feeder::Many,
+        }
+    }
+}
+
 /// Whether a function is rendered as a component (see the module documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rendered {
@@ -2031,8 +2074,11 @@ impl Calls {
 
     /// Whether `symbol` is a plain signal's accessor: a proven `createSignal` given a value,
     /// never a function, its accessor bound in the tuple as a plain `const`. A call of it reads
-    /// that signal alone and runs no code of the module's (a derived signal's runs its
-    /// function; a memo's, an optimistic signal's, are not this). Constant time.
+    /// that signal and no other source, and runs no code of the module's (a derived signal's
+    /// runs its function; a memo's, an optimistic signal's, are not this); its value is
+    /// computed from nothing else. What is computed from it is another matter: a computation
+    /// that calls it tracks it, so a memo over it, or a prop whose getter reads it, is fresh
+    /// there too. Constant time.
     pub fn plain(&self, symbol: SymbolId) -> bool {
         !self.opaque && (self.plain_signals.contains(&symbol) || self.setterless.contains(&symbol))
     }
@@ -2293,11 +2339,16 @@ impl Calls {
     ///   proxy the module put there: a store (or props object) whose value or member is placed
     ///   in a local component's props escapes when that component's props pass a member on, or
     ///   escape (the same fixpoint).
-    pub fn escaped_sources(&self, scoping: &Scoping) -> FxHashSet<SymbolId> {
-        let mut escaped = FxHashSet::default();
+    ///
+    /// The answer also holds the sources each memo's function reads ([`Escapes::feeds`]): code
+    /// outside the module that reads a memo (or a memo it creates) subscribes its caller to
+    /// what that memo's function read, which an escape of the source itself does not show.
+    pub fn escaped_sources(&self, scoping: &Scoping) -> Escapes {
+        let mut escapes = Escapes::default();
         if self.opaque || self.tracked.is_empty() {
-            return escaped;
+            return escapes;
         }
+        let mut escaped = FxHashSet::default();
         let count = self.functions.len();
         let mut handed = vec![false; count];
         let mut queue: Vec<FnId> = Vec::new();
@@ -2442,7 +2493,138 @@ impl Calls {
                 }
             }
         }
-        escaped
+        escapes.fed = self.fed_sources(&handed, &escaped, &parameters);
+        escapes.escaped = escaped;
+        escapes
+    }
+
+    /// The sources a memo's function reads, each with that function ([`Escapes::feeds`]), of
+    /// the memos code outside the module may reach (read, or create and read): a memo written
+    /// in place whose value no plain binding holds (`api.use(createMemo(fn))`), one whose
+    /// binding escapes (`escaped`), one created in a function handed out (`handed`), or one
+    /// that a memo's function or a component's props read (any memo's: a superset). A source
+    /// is fed by a memo when a use of it (or of a plain alias of it) sits in that memo's
+    /// function written in place, or in a function it runs through a synchronous site
+    /// ([`Timing::Sync`]: a call); or in a local component's props (the getter the compiler
+    /// makes runs wherever the receiver reads it) whose parameter a memo's function uses, or
+    /// that are passed on or are not a tracked parameter's (any memo, then). An effect's
+    /// function is no memo's: nothing reads an effect. Two passes over the callbacks, the sites
+    /// and the uses (all the memos, then the reachable ones): linear.
+    fn fed_sources(
+        &self,
+        handed: &[bool],
+        escaped: &FxHashSet<SymbolId>,
+        parameters: &FxHashMap<FnId, SymbolId>,
+    ) -> FxHashMap<SymbolId, Feeder> {
+        let memos: Vec<(FnId, &PrimitiveCall)> = self
+            .callbacks
+            .iter()
+            .filter(|(_, role, _)| *role == Role::Compute)
+            .filter_map(|&(id, _, call)| {
+                solid_kernel::work::tick();
+                let call = self.primitives.get(&call)?;
+                (call.proven && call.primitive == SolidPrimitive::CreateMemo).then_some((id, call))
+            })
+            .collect();
+        if memos.is_empty() {
+            return FxHashMap::default();
+        }
+        let all = self.feeders(memos.iter().map(|(id, _)| *id), parameters);
+        let reachable = memos.iter().filter_map(|&(id, call)| {
+            let open = match call.getter.or(call.result) {
+                None => true,
+                Some(binding) => {
+                    let binding = self.canonical(binding);
+                    escaped.contains(&binding)
+                        || handed[call.from.index()]
+                        || all.contains_key(&binding)
+                }
+            };
+            open.then_some(id)
+        });
+        self.feeders(reachable, parameters)
+    }
+
+    /// The sources the functions `memos` (memos' functions) read ([`Calls::fed_sources`]).
+    fn feeders(
+        &self,
+        memos: impl Iterator<Item = FnId>,
+        parameters: &FxHashMap<FnId, SymbolId>,
+    ) -> FxHashMap<SymbolId, Feeder> {
+        let mut labels: Vec<Option<Feeder>> = vec![None; self.functions.len()];
+        let mut queue: Vec<FnId> = Vec::new();
+        let label = |labels: &mut Vec<Option<Feeder>>, id: FnId, by: Feeder| {
+            let at = &mut labels[id.index()];
+            let joined = at.map_or(by, |held| held.join(by));
+            if *at != Some(joined) {
+                *at = Some(joined);
+                true
+            } else {
+                false
+            }
+        };
+        for id in memos {
+            solid_kernel::work::tick();
+            if label(&mut labels, id, Feeder::One(id)) {
+                queue.push(id);
+            }
+        }
+        while let Some(id) = queue.pop() {
+            solid_kernel::work::tick();
+            let Some(by) = labels[id.index()] else {
+                continue;
+            };
+            for site in self.sites_from(id) {
+                solid_kernel::work::tick();
+                if site.kind.timing() == Timing::Sync && label(&mut labels, site.to, by) {
+                    queue.push(site.to);
+                }
+            }
+        }
+        let join = |map: &mut FxHashMap<SymbolId, Feeder>, symbol: SymbolId, by: Feeder| {
+            let entry = map.entry(symbol).or_insert(by);
+            *entry = entry.join(by);
+        };
+        // The memos that read each props parameter; any memo when the props are passed on.
+        let mut readers: FxHashMap<SymbolId, Feeder> = FxHashMap::default();
+        for &(symbol, used) in &self.uses {
+            solid_kernel::work::tick();
+            let root = self.canonical(symbol);
+            if self.tracked.get(&root) != Some(&Tracked::Props) {
+                continue;
+            }
+            if used.props {
+                join(&mut readers, root, Feeder::Many);
+            } else if let Some(by) = labels[used.from.index()] {
+                join(&mut readers, root, by);
+            }
+        }
+        let mut fed: FxHashMap<SymbolId, Feeder> = FxHashMap::default();
+        for &(symbol, used) in &self.uses {
+            solid_kernel::work::tick();
+            let root = self.canonical(symbol);
+            if !self.tracked.contains_key(&root) {
+                continue;
+            }
+            if let Some(by) = labels[used.from.index()] {
+                join(&mut fed, root, by);
+            }
+            if used.props {
+                let parameter = used
+                    .receiver
+                    .and_then(|tag| self.bound(tag))
+                    .and_then(|function| parameters.get(&function));
+                match parameter {
+                    Some(parameter) => {
+                        if let Some(&by) = readers.get(parameter) {
+                            join(&mut fed, root, by);
+                        }
+                    }
+                    None => join(&mut fed, root, Feeder::Many),
+                }
+            }
+        }
+        fed
     }
 
     /// Whether each function can run inside `contexts` (see the module documentation): two
