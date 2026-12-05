@@ -190,6 +190,11 @@ const DERIVED: &[(&str, &str, &str)] = &[
         r#""c " + (dp() ? "on" : "")"#,
     ),
     (
+        "D14 derived writes before it reads",
+        "const dw = () => (setU(7), u());",
+        r#""c " + (dw() > 3 ? "on" : "")"#,
+    ),
+    (
         "D13 derived shadowed",
         "const d13 = () => s(); { const d13 = () => 1; void d13; }",
         r#""c " + (d13() ? "on" : "")"#,
@@ -1045,8 +1050,8 @@ fn evaluation_agrees_with_the_runtime() {
     );
     eprintln!("evaluation: {derived_reads} derived reads (fact C7)");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    // Fact C7's probes: D1-D5, D10 and D11a's body (`s()` before `||`) are followed.
-    assert!(derived_reads >= 7, "{derived_reads} derived reads");
+    // Fact C7's probes: D1-D5 and D10 are followed (D11a's body calls another accessor).
+    assert!(derived_reads >= 6, "{derived_reads} derived reads");
     // Not vacuous: both answers are decided on many probes, and both kinds of data.
     assert!(yes >= 60 && no >= 60, "{yes} Yes, {no} No");
     assert!(closed >= 8 && open >= 8, "{closed} closed, {open} declined");

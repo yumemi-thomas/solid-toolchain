@@ -1446,8 +1446,9 @@ export class K {{ m() {{ const q4 = late(); return q4; }} }}
     assert_eq!(a.derived("q4"), Some(Tracked::Accessor));
 }
 
-/// One level: a body's certain read is its own, never one made through another accessor's call;
-/// a cycle answers nothing and ends. A shadowing binding is its own accessor.
+/// One level: a body that calls another accessor (or anything but a proven accessor or memo,
+/// which may write the source it then reads) is no derived accessor's; a cycle answers nothing
+/// and ends. A shadowing binding is its own accessor.
 #[test]
 fn nested_and_recursive_derived_accessors() {
     let a = answers(&format!(
@@ -1470,12 +1471,28 @@ const q6 = self1();
   const q7 = leaf();
 }}
 const q8 = leaf();
+const writes = () => (setRead(1), read());
+const assigns = () => ((store.x = 1), read());
+const method = () => [1].includes(read());
+const global = () => String(read());
+const fresh = () => new Date(read()).getTime();
+const q9 = writes();
+const q10 = assigns();
+const q11 = method();
+const q12 = global();
+const q13 = fresh();
+const memoOnly = () => memo() > 1 && read() < 3;
+const q14 = memoOnly();
 "
     ));
+    for name in ["q9", "q10", "q11", "q12", "q13"] {
+        assert_eq!(a.derived(name), None, "{name}");
+    }
+    assert_eq!(a.derived("q14"), Some(Tracked::Memo));
     assert_eq!(a.derived("q1"), None);
-    assert_eq!(a.derived("q2"), Some(Tracked::Memo));
+    assert_eq!(a.derived("q2"), None);
     assert_eq!(a.derived("q3"), None);
-    assert_eq!(a.derived("q4"), Some(Tracked::Accessor));
+    assert_eq!(a.derived("q4"), None);
     assert_eq!(a.derived("q5"), None);
     assert_eq!(a.derived("q6"), None);
     assert_eq!(a.derived("q7"), None);
@@ -1510,10 +1527,11 @@ later = read;
 fn derived_answers_do_not_depend_on_the_order_of_questions() {
     let source = format!(
         "{PRELUDE}const leaf = () => read();
+const pick = () => (memo() > 1 ? 'a' : 'b');
 const through = () => leaf() + memo();
 const a1 = () => store.on + b1();
 const b1 = () => a1() + leaf();
-export const all = [through(), b1(), a1() && leaf(), `${{through()}}`];"
+export const all = [through(), b1(), leaf() && a1(), `${{pick()}}`, leaf() + pick()];"
     );
     let allocator = Allocator::default();
     let document = Document::new(&source, "test.tsx");
@@ -1578,10 +1596,11 @@ export const all = [through(), b1(), a1() && leaf(), `${{through()}}`];"
             .derived
             .map(|evidence| evidence.kind)
     };
-    // `through`'s body: `leaf()` is an unknown leaf of it, `memo()` its certain read.
-    assert_eq!(derived("through()"), Some(Tracked::Memo));
-    assert_eq!(derived("a1()"), Some(Tracked::Store));
+    // A body calling another accessor is no derived accessor's.
+    assert_eq!(derived("through()"), None);
+    assert_eq!(derived("a1()"), None);
     assert_eq!(derived("b1()"), None);
-    assert_eq!(derived("a1() && leaf()"), Some(Tracked::Store));
-    assert_eq!(derived("`${through()}`"), Some(Tracked::Memo));
+    assert_eq!(derived("leaf() && a1()"), Some(Tracked::Accessor));
+    assert_eq!(derived("`${pick()}`"), Some(Tracked::Memo));
+    assert_eq!(derived("leaf() + pick()"), Some(Tracked::Accessor));
 }

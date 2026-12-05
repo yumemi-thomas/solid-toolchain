@@ -136,7 +136,11 @@
 //!   parentheses and TypeScript's wrappers, is an arrow with no parameter, not `async`, whose
 //!   body is an expression ([`derived_body`], shared with [`crate::snapshots`]' derived
 //!   functions) naming no `this`, `arguments`, `new.target` or `super` (an arrow reads its
-//!   enclosing function's);
+//!   enclosing function's), and running nothing that may write between its reads: no call
+//!   but a proven accessor's or memo's (another accessor's, a setter's, a method's may write
+//!   the source it then reads: `() => (setS(1), s())`), no assignment, update, `delete`,
+//!   `new`, tagged template, `await`, `yield` or `import()` ([`Plain`]). A getter that writes
+//!   while it is read is outside the premise, as everywhere in this fact;
 //! - the call graph's function for it ([`Calls::bound`], not an alias), used only by calls: it
 //!   does not escape ([`Calls::escapes`]: not exported, passed to any function, `untrack` and
 //!   `createMemo` included, read as a member, used as a value) and is not rendered as a tag
@@ -149,10 +153,10 @@
 //! The call's answer in the summary slots stays `main`'s (an unknown leaf, [`Undecided::Call`]);
 //! the body's certain read fills [`Slots::derived`] for the call, and through it for every part
 //! that evaluates the call whenever it is evaluated (not on a branch the constants do not
-//! decide, nor after a `?.`). One level only: a body's certain read is its own, never one made
-//! through another accessor's call (that call is an unknown leaf of the body), so a cycle of
-//! accessors (`a = () => b()`, `b = () => a()`) answers nothing, and no answer depends on which
-//! accessor was asked first. The accessors are found on the first call of a candidate (one walk
+//! decide, nor after a `?.`). One level only: a body that calls another accessor is no
+//! derived accessor's (the call may write), so a cycle of accessors (`a = () => b()`, `b = ()
+//! => a()`) answers nothing and ends, and no answer depends on which accessor was asked first
+//! (while the table is built, such a call is not followed: [`Part::cut`]). The accessors are found on the first call of a candidate (one walk
 //! of the program, each body answered once, the parts holding a candidate's call kept only once
 //! the table is built: [`Part::cut`]); a module none of whose evaluated calls is a candidate
 //! never pays for it. Readers: `solid/components-return-once` and
@@ -1503,8 +1507,9 @@ impl Walk<'_, '_> {
 
     /// The module's derived accessors: one walk of the program (under the depth gate the call
     /// graph's own walk passed: a candidate exists only in a module it read), each body
-    /// answered once, its candidates' calls not followed (one level: a body's certain read is
-    /// its own, never a read through another accessor).
+    /// answered once. A plain body ([`Plain`]) calls no candidate, so no body walk meets one;
+    /// should one, it is not followed and the parts holding it are not kept ([`Followed::Cut`]),
+    /// so no answer depends on the table being built.
     fn accessors(&mut self) -> Accessors {
         let Some(program) = self.inputs.program else {
             return Accessors::default();
@@ -1959,8 +1964,7 @@ impl<'a> Visit<'a> for Finder<'_, '_> {
 
 impl Finder<'_, '_> {
     /// `const f = () => expression`: a derived accessor when the call graph proves the binding
-    /// a candidate, the arrow is the function it holds, and the body names no `this`,
-    /// `arguments`, `new.target` or `super` (an arrow reads its enclosing function's).
+    /// a candidate, the arrow is the function it holds, and the body is plain ([`Plain`]).
     fn declarator(&mut self, declarator: &VariableDeclarator<'_>) {
         let BindingPattern::BindingIdentifier(local) = &declarator.id else {
             return;
@@ -1977,7 +1981,7 @@ impl Finder<'_, '_> {
         let calls = self.walk.inputs.calls;
         if !self.walk.candidate(symbol)
             || calls.bound(symbol) != calls.function(arrow.node_id())
-            || !Lexical::plain(body)
+            || !Plain::holds(self.walk.inputs.scoping, calls, body)
         {
             return;
         }
@@ -1993,31 +1997,64 @@ impl Finder<'_, '_> {
     }
 }
 
-/// Whether an arrow's body names its enclosing function's `this`, `arguments`, `new.target`
-/// or `super` (anywhere in it, a function inside it included: the walk is syntactic).
-#[derive(Default)]
-struct Lexical {
+/// Whether an arrow's body is plain enough to be a derived accessor's: it names no `this`,
+/// `arguments`, `new.target` or `super` (an arrow reads its enclosing function's), and runs no
+/// code that may write between its reads: no call but of a proven accessor or memo
+/// ([`Calls::tracked`]: another accessor's call, a setter's, a method's may write the source
+/// it then reads, `() => (setS(1), s())`), no assignment, update, `delete`, `new`, tagged
+/// template, `await`, `yield` or `import()`. Anywhere in it, a function inside it included:
+/// the walk is syntactic.
+struct Plain<'p> {
+    scoping: &'p Scoping,
+    calls: &'p Calls,
     found: bool,
 }
 
-impl Lexical {
-    fn plain(body: &Expression<'_>) -> bool {
-        let mut lexical = Lexical::default();
-        lexical.visit_expression(body);
-        !lexical.found
+impl Plain<'_> {
+    fn holds(scoping: &Scoping, calls: &Calls, body: &Expression<'_>) -> bool {
+        let mut plain = Plain {
+            scoping,
+            calls,
+            found: false,
+        };
+        plain.visit_expression(body);
+        !plain.found
+    }
+
+    /// `call`'s callee is a proven accessor's or memo's binding.
+    fn tracked(&self, call: &CallExpression<'_>) -> bool {
+        let Expression::Identifier(callee) = strip(&call.callee) else {
+            return false;
+        };
+        callee
+            .reference_id
+            .get()
+            .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
+            .is_some_and(|symbol| self.calls.tracked(symbol).is_some())
     }
 }
 
-impl<'a> Visit<'a> for Lexical {
+impl<'a> Visit<'a> for Plain<'_> {
     fn enter_node(&mut self, kind: AstKind<'a>) {
         solid_kernel::work::tick();
         match kind {
-            AstKind::ThisExpression(_) | AstKind::Super(_) | AstKind::NewTarget(_) => {
+            AstKind::ThisExpression(_)
+            | AstKind::Super(_)
+            | AstKind::NewTarget(_)
+            | AstKind::AssignmentExpression(_)
+            | AstKind::UpdateExpression(_)
+            | AstKind::NewExpression(_)
+            | AstKind::TaggedTemplateExpression(_)
+            | AstKind::AwaitExpression(_)
+            | AstKind::YieldExpression(_)
+            | AstKind::ImportExpression(_) => self.found = true,
+            AstKind::UnaryExpression(unary) if unary.operator == UnaryOperator::Delete => {
                 self.found = true;
             }
             AstKind::IdentifierReference(identifier) if identifier.name == "arguments" => {
                 self.found = true;
             }
+            AstKind::CallExpression(call) if !self.tracked(call) => self.found = true,
             _ => {}
         }
     }
