@@ -152,7 +152,16 @@
 //! component element's attribute or child (the component may read it in a handler of its own;
 //! Solid's `<Show>` and `<For>` too), in a native element's spread, in a class body, or in an
 //! `async` or generator component. The member fix holds its last value to the same rule: a
-//! signal's read there needs every use of the local read at render.
+//! signal's read there needs every use of the local read at render. So does a use the
+//! compiler reads in an effect beside code that does more than read (a call but the globals
+//! `String`, `Number`, `Boolean` and `Math`'s, `new`, a tagged template, an assignment,
+//! `++`/`--`), in a native element's attribute or child or a fragment's child: the effect runs
+//! that code again at each write, where it ran once (`{Child({ x: open })}` creates a new
+//! `Child`). An event handler's or a `ref`'s value is read once, at render.
+//!
+//! Any use of a local in a `ref`'s value refuses every fix, for every key: the compiler
+//! assigns a value that is not a function (`ref={r}` is `r = el`), and `props.r = el` writes a
+//! getter that drops it, so the element is never stored.
 //!
 //! `solid/reactivity` owns a prop's value bound whole (`const inbox = props.inbox`) and the
 //! signal and store reads, destructured or not: there the question is what was read once, here
@@ -713,14 +722,17 @@ impl<'a> Scan<'_, '_, 'a> {
             && cx.props_unwritten(component, id, &cx.captures(component))
             && pattern.properties.iter().all(|property| {
                 solid_kernel::work::tick();
-                let local = property
+                // A nested pattern (`{ inbox: { value } }`) binds no local here: not proven.
+                let Some(local) = property
                     .value
                     .get_binding_identifier()
-                    .and_then(|local| local.symbol_id.get());
+                    .and_then(|local| local.symbol_id.get())
+                else {
+                    return false;
+                };
                 static_key(&property.key).is_some_and(|key| {
                     cx.prop_stable(id, key)
-                        && (!local.is_some_and(|local| late.has(local))
-                            || cx.prop_constant(id, key).is_constant())
+                        && (!late.has(local) || cx.prop_constant(id, key).is_constant())
                 })
             })
     }
@@ -913,8 +925,17 @@ struct Uses<'s, 'c, 'a> {
     /// The native elements' spread attributes and class bodies around the walk: read when the
     /// compiler or a later `new` decides.
     deferred: u32,
-    /// The locals with a use that may run after the render ([`Uses::late`]).
+    /// The locals with a use that may run after the render, or in an effect of the
+    /// compiler's beside code doing more than read ([`Uses::late_in`]).
     late: FxHashSet<SymbolId>,
+    /// The `ref` attributes around the walk: a use there refuses the fix.
+    refs: u32,
+    /// The next expression container is an event handler's or a `ref`'s value, which the
+    /// compiler reads once at render, never in an effect.
+    untracked_value: bool,
+    /// The expression containers around the walk the compiler may read in an effect of its
+    /// own, innermost last ([`Effect`]).
+    effects: Vec<Effect>,
     /// The type queries around the walk (`typeof local` written in a type).
     types: u32,
     /// What TypeScript narrows in the component; `None` in a file it does not check.
@@ -1052,6 +1073,9 @@ impl<'s, 'c, 'a> Uses<'s, 'c, 'a> {
             components: 0,
             deferred: 0,
             late: FxHashSet::default(),
+            refs: 0,
+            untracked_value: false,
+            effects: Vec::new(),
             types: 0,
             narrow,
             props: None,
@@ -1065,8 +1089,54 @@ impl<'s, 'c, 'a> Uses<'s, 'c, 'a> {
         if self.functions > 1 || self.components > 0 || self.deferred > 0 {
             self.late.insert(symbol);
         }
+        // A `ref` the compiler assigns when its value is not a function: `ref={r}` compiles to
+        // `r = el` (`ref(r$) { … r = r$ }` on a component), and `props.r = el` writes a getter
+        // that drops it. Anything in a `ref`'s value refuses the fix, whatever wraps it
+        // (`r!`, `r as T`, `(r)`, a callback: the cheapest line to hold).
+        if self.refs > 0 {
+            self.refused = true;
+        }
+        let functions = self.functions;
+        if let Some(effect) = self.effects.last_mut()
+            && effect.functions == functions
+        {
+            effect.locals.push(symbol);
+        }
         if let Some(narrow) = &mut self.narrow {
             narrow.uses.push((symbol, self.functions));
+        }
+    }
+
+    /// Code that does more than read runs here: a call (`String`, `Number`, `Boolean` and
+    /// `Math`'s, the globals, excepted), `new`, a tagged template, an assignment, `++`/`--`,
+    /// `delete`. In an expression container the compiler reads in an effect, it runs again at
+    /// each change of what the effect tracks.
+    fn runs_code(&mut self) {
+        let functions = self.functions;
+        if let Some(effect) = self.effects.last_mut()
+            && effect.functions == functions
+        {
+            effect.runs_code = true;
+        }
+    }
+
+    /// Whether `callee` is a global the walk knows reads only (`String(x)`, `Math.max(a, b)`):
+    /// it converts its arguments, as the local's read would.
+    fn reading_callee(&self, callee: &Expression<'_>) -> bool {
+        let global = |identifier: &IdentifierReference<'_>, names: &[&str]| {
+            names.contains(&identifier.name.as_str())
+                && identifier.reference_id.get().is_some_and(|reference| {
+                    self.scoping.get_reference(reference).symbol_id().is_none()
+                })
+        };
+        match unwrap_ts(callee) {
+            Expression::Identifier(identifier) => {
+                global(identifier, &["String", "Number", "Boolean"])
+            }
+            Expression::StaticMemberExpression(member) => {
+                matches!(&member.object, Expression::Identifier(object) if global(object, &["Math"]))
+            }
+            _ => false,
         }
     }
 
@@ -1285,7 +1355,69 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         self.callee(&call.callee);
+        if !self.reading_callee(&call.callee) {
+            self.runs_code();
+        }
         walk::walk_call_expression(self, call);
+    }
+
+    fn visit_new_expression(&mut self, new: &NewExpression<'a>) {
+        self.runs_code();
+        walk::walk_new_expression(self, new);
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        self.runs_code();
+        walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_update_expression(&mut self, update: &UpdateExpression<'a>) {
+        self.runs_code();
+        walk::walk_update_expression(self, update);
+    }
+
+    // A `ref`'s value refuses the fix ([`Uses::used`]); an event handler's and a `ref`'s are
+    // read once, at render: no effect of the compiler's reads them again.
+    fn visit_jsx_attribute(&mut self, attribute: &JSXAttribute<'a>) {
+        let (reference, handler) = match &attribute.name {
+            JSXAttributeName::Identifier(name) => (
+                name.name == "ref",
+                name.name.strip_prefix("on").is_some_and(|event| {
+                    event.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                }),
+            ),
+            JSXAttributeName::NamespacedName(name) => (
+                false,
+                matches!(name.namespace.name.as_str(), "on" | "oncapture"),
+            ),
+        };
+        self.refs += u32::from(reference);
+        self.untracked_value = reference || handler;
+        walk::walk_jsx_attribute(self, attribute);
+        self.untracked_value = false;
+        self.refs -= u32::from(reference);
+    }
+
+    // A native element's attribute or child, a fragment's child: the compiler reads it in an
+    // effect of its own when it is not plain, and runs it again at each change of what it
+    // reads. A local's read moved there (`props.open`) is one such change: code that does more
+    // than read, which ran once with the local, now runs again at each write
+    // (`{Child({ x: open })}` creates a new `Child`, its state anew).
+    fn visit_jsx_expression_container(&mut self, container: &JSXExpressionContainer<'a>) {
+        if std::mem::take(&mut self.untracked_value) {
+            walk::walk_jsx_expression_container(self, container);
+            return;
+        }
+        self.effects.push(Effect {
+            functions: self.functions,
+            runs_code: false,
+            locals: Vec::new(),
+        });
+        walk::walk_jsx_expression_container(self, container);
+        let effect = self.effects.pop().expect("pushed above");
+        if effect.runs_code {
+            self.late.extend(effect.locals);
+        }
     }
 
     // Where a use may be read after the render ([`Uses::late`]).
@@ -1411,6 +1543,7 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
     fn visit_unary_expression(&mut self, unary: &UnaryExpression<'a>) {
         if unary.operator == UnaryOperator::Delete {
             self.refused = true;
+            self.runs_code();
         }
         walk::walk_unary_expression(self, unary);
     }
@@ -1433,6 +1566,7 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
 
     fn visit_tagged_template_expression(&mut self, tagged: &TaggedTemplateExpression<'a>) {
         self.callee(&tagged.tag);
+        self.runs_code();
         walk::walk_tagged_template_expression(self, tagged);
     }
 
@@ -1458,6 +1592,16 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
     }
 }
 
+/// An expression container the compiler may read in an effect ([`Uses`]'
+/// `visit_jsx_expression_container`): the locals used in it, in the function it is written
+/// in, and whether code that does more than read runs there ([`Uses::runs_code`]). When it
+/// does, its locals count as late: a key that follows a signal would run that code again.
+struct Effect {
+    functions: u32,
+    runs_code: bool,
+    locals: Vec<SymbolId>,
+}
+
 /// The locals a fix replaces whose value may be read after the render ([`Uses::late_in`]).
 enum Late {
     /// Every one: the component is `async` or a generator, whose code may run after it returns.
@@ -1465,7 +1609,10 @@ enum Late {
     /// Those with a use in a function written in the component (a handler, a callback, an
     /// effect, a timer, a `ref`, a row or a render prop), in a component element's attribute or
     /// child (`<Child onPick={pick} />`, `<Show>{label}</Show>`: the component may read it in
-    /// a handler of its own), in a native element's spread, or in a class body.
+    /// a handler of its own), in a native element's spread, or in a class body; and those in
+    /// an expression container the compiler reads in an effect, beside code doing more than
+    /// read (`{Child({ x: open })}`, `{format(open)}`: a key that follows a signal runs that
+    /// code again at each write, [`Effect`]).
     Some(FxHashSet<SymbolId>),
 }
 

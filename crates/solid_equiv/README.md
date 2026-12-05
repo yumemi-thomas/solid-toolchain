@@ -187,6 +187,13 @@ What a fix may change is compared exactly otherwise:
   DOM once every event was dispatched and the runtime applied the updates they made
   (`dom after events:`), for a fix whose rows must show what the original's show after an
   update (`solid/prefer-for`: a `<For>` row kept where `.map` made it again).
+- **The first render's DOM to the handlers** (`FixCase::first_render_dom`): under
+  `FixRun::first_render`, a contract that declares `dom-reads` has each attribute and text node
+  the runtime's updates (`flush`) wrote set back to what it held before the next event is
+  dispatched, so a handler reads the DOM the first render and the handlers left, not the update
+  the fix is for (`solid/no-destructure`: `title={String(props.open)}` read as
+  `e.currentTarget.title`). Inserted or removed nodes, unreflected properties, and everything a
+  handler reads outside the DOM stay as the update left them.
 - **The whole document** (#58): each DOM snapshot also logs the run's document outside its
   container (`<#container>` in its place) when it is not what it was as the container was
   attached: a `<Portal>`'s content wherever it mounts (`body`, `document.head`,

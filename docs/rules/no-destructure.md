@@ -213,6 +213,36 @@ withheld, and `no-destructure-handler-tracked.tsx` and `no-destructure-handler-g
 local given as a native element's handler, read once when the element is built) keep the fix
 where the reads are at render.
 
+The same holds for a use the compiler reads in an effect beside code that does more than read:
+a call (but `String`, `Number`, `Boolean` and `Math`'s, the globals), `new`, a tagged template,
+an assignment or `++`/`--`, in a native element's attribute or child, or a fragment's child.
+The effect runs again at each change of the moved read, and that code with it, where it ran
+once with the local: `{Child({ x: open })}` creates a new `Child` at each write, its state
+anew, and a node a handler was given is replaced (`no-destructure-call-child.tsx`);
+`title={(saved = open, "x")}` writes `saved` again (`no-destructure-seq-assign.tsx`). An event
+handler's value is read once, when the element is built: `onClick={make(open)}` keeps the fix
+(`no-destructure-handler-call.tsx`).
+
+A handler that reads the DOM the fix now updates (`title={String(open)}` and
+`e.currentTarget.title`, `prop:title`, a stored element's `textContent`) reads the new value
+after a write, where the original kept the first one. That is the update the fix is for, and
+the fix gate's contract declares it (`dom-reads`: before each event, what the runtime's
+updates wrote to an attribute or a text node is set back to what the first render left; the
+reproductions `no-destructure-title-read.tsx`, `-prop-title-read.tsx`,
+`-stored-element-read.tsx`). Everything else a handler reads, the prop itself or a local
+computed from it, is compared exactly.
+
+**A `ref` given the local withholds the fix, for every key.** The compiler assigns a `ref`
+whose value is not a function: `ref={r}` compiles to `r = el` (on a component, `ref(r$) { … r
+= r$ }`). After the fix that is `props.r = el`, a write to the getter the compiler defines for
+the key, which drops it: the element is never stored, and a later read differs on the first
+render (`r={on() ? keep : undefined}`, `r={el()}` with `createSignal(null)`: the reproductions
+`no-destructure-ref-*.tsx`; the bare read was on main since #212). Any use of a local in a
+`ref`'s value refuses the fix, whatever wraps it (`r!`, `r as T`, `(r)`, a callback), on a
+native element or a component, in `<Show>` or `<For>` children too. A spread
+(`{...{ ref: r }}`) gives the `ref` to the runtime, which calls it or drops it and never
+assigns it: a constant key keeps its fix there (`no-destructure-ref-spread-constant.tsx`).
+
 **What C1 does not change.** Aliasing between keys (`<A inbox={BOX} target={BOX} />`) does not
 matter to the parameter fix: each key is the same object at every read, so a mutation through
 one local, or a closure of the parent's called (#195), is seen alike by the local and the moved

@@ -221,25 +221,28 @@ fn a_props_value_destructured_and_read_in_jsx() {
 /// handler) is not fixed: with the prop absent it throws a message naming the callee as written.
 #[test]
 fn a_called_local_stays_unbound() {
+    // The called keys are the module's functions, passed plain: a key that follows a signal,
+    // called in a child, would run its call again at each write (`{show()}` with `show={s()}`,
+    // withheld below).
     let spinner = signal_site("<Spinner show={show} label={s()} />");
     let format = signal_site("<A format={format} value={s()} />");
-    let tag = signal_site("<A tag={s()} />");
+    let tag = signal_site("<A tag={tag} value={s()} />");
     for (source, after) in [
         (
-            format!("function Spinner({{ show, label }}) {{ return <i>{{show()}}{{label}}</i>; }}{spinner}"),
-            format!("function Spinner(props) {{ return <i>{{(0, props.show)()}}{{props.label}}</i>; }}{spinner}"),
+            format!("function show() {{}}\nfunction Spinner({{ show, label }}) {{ return <i>{{show()}}{{label}}</i>; }}{spinner}"),
+            format!("function show() {{}}\nfunction Spinner(props) {{ return <i>{{(0, props.show)()}}{{props.label}}</i>; }}{spinner}"),
         ),
         (
-            format!("function A({{ format, value }}) {{ return <i title={{(format)(value)}}>{{format?.(value)}}</i>; }}{format}"),
-            format!("function A(props) {{ return <i title={{((0, props.format))(props.value)}}>{{(0, props.format)?.(props.value)}}</i>; }}{format}"),
+            format!("function format() {{}}\nfunction A({{ format, value }}) {{ return <i title={{(format)(\"v\")}}>{{format?.(\"v\")}}{{value}}</i>; }}{format}"),
+            format!("function format() {{}}\nfunction A(props) {{ return <i title={{((0, props.format))(\"v\")}}>{{(0, props.format)?.(\"v\")}}{{props.value}}</i>; }}{format}"),
         ),
         (
-            format!("function A({{ tag }}) {{ return <i>{{tag`x`}}</i>; }}{tag}"),
-            format!("function A(props) {{ return <i>{{(0, props.tag)`x`}}</i>; }}{tag}"),
+            format!("function tag() {{}}\nfunction A({{ tag, value }}) {{ return <i>{{tag`x`}}{{value}}</i>; }}{tag}"),
+            format!("function tag() {{}}\nfunction A(props) {{ return <i>{{(0, props.tag)`x`}}{{props.value}}</i>; }}{tag}"),
         ),
         (
-            "function Mailbox(props) {\n  const { address } = props.inbox;\n  return <i>{address()}</i>;\n}\nexport const App = () => <Mailbox inbox={{ address: address }} />;".to_owned(),
-            "function Mailbox(props) {\n  return <i>{(0, props.inbox.address)()}</i>;\n}\nexport const App = () => <Mailbox inbox={{ address: address }} />;".to_owned(),
+            "function address() {}\nfunction Mailbox(props) {\n  const { address } = props.inbox;\n  return <i>{address()}</i>;\n}\nexport const App = () => <Mailbox inbox={{ address: address }} />;".to_owned(),
+            "function address() {}\nfunction Mailbox(props) {\n  return <i>{(0, props.inbox.address)()}</i>;\n}\nexport const App = () => <Mailbox inbox={{ address: address }} />;".to_owned(),
         ),
     ] {
         assert_eq!(fixed(RULE, &source), after, "{source}");
@@ -571,8 +574,8 @@ fn a_narrowing_the_fix_keeps_leaves_it() {
     for (source, fixed_source) in [
         // Narrowed in place, or in the handler that uses it.
         (
-            format!("function I({{ first }}: {{ first: string | number }}) {{\n  return <b>{{typeof first === \"string\" ? first.toUpperCase() : first}}</b>;\n}}{i}"),
-            format!("function I(props: {{ first: string | number }}) {{\n  return <b>{{typeof props.first === \"string\" ? props.first.toUpperCase() : props.first}}</b>;\n}}{i}"),
+            format!("function I({{ first }}: {{ first: string | number }}) {{\n  return <b>{{typeof first === \"string\" ? first.length : first}}</b>;\n}}{i}"),
+            format!("function I(props: {{ first: string | number }}) {{\n  return <b>{{typeof props.first === \"string\" ? props.first.length : props.first}}</b>;\n}}{i}"),
         ),
         (
             format!("function J({{ first, n }}: {{ first: string | number; n: string }}) {{\n  return <b onClick={{() => {{ if (typeof first === \"string\") console.log(first.toUpperCase()); }}}}>{{first}}{{n}}</b>;\n}}{j}"),
@@ -1861,4 +1864,150 @@ fn a_late_read_of_a_signal_key_withholds_the_fix() {
         "<Panel inbox={{ value: closed() }} />",
     );
     assert_eq!(member_kept, [1]);
+}
+
+/// A `ref` the compiler assigns (`ref={r}` compiles to `r = el` when the value is no function;
+/// on a component, `ref(r$) { … r = r$ }`): the fix would write `props.r = el`, a getter that
+/// drops it, and the first render differs (the round-2 review of #224's fix). Any use of a
+/// local in a `ref`'s value refuses the fix, for every key, whatever wraps it.
+#[test]
+fn a_local_in_a_ref_withholds_the_fix() {
+    let fixes = |body: &str, site: &str| -> Vec<usize> {
+        let source = format!(
+            "import {{ createSignal, Show, For }} from 'solid-js';\nconst [on, setOn] = createSignal(false);\nconst [el, setEl] = createSignal(null);\nexport {{ setOn, setEl }};\nconst keep = (el: any) => console.log(el);\nfunction Box(props: any) {{ return <b ref={{props.ref}}>x</b>; }}\n{body}\nexport const App = () => {site};"
+        );
+        check(RULE, &source)
+            .iter()
+            .map(|diagnostic| diagnostic.suggestions.len())
+            .collect()
+    };
+    let rendered = "<u>{r ? 'y' : 'n'}</u>";
+    for site in [
+        "<Panel r={on() ? keep : undefined} />",
+        "<Panel r={on() && keep} />",
+        "<Panel r={el()} />",
+    ] {
+        for value in ["r", "r!", "r as any", "(r)", "(el) => r?.(el)"] {
+            let body = format!(
+                "function Panel({{ r }}: any) {{ return <p><i ref={{{value}}}>b</i>{rendered}</p>; }}"
+            );
+            assert_eq!(fixes(&body, site), [0], "{body} {site}");
+        }
+        for body in [
+            format!(
+                "function Panel({{ r }}: any) {{ return <p><Box ref={{r}} />{rendered}</p>; }}"
+            ),
+            format!(
+                "function Panel({{ r }}: any) {{ return <p><Show when={{true}}><i ref={{r}}>b</i></Show>{rendered}</p>; }}"
+            ),
+            format!(
+                "function Panel({{ r }}: any) {{ return <p><For each={{[1]}}>{{() => <i ref={{r}}>b</i>}}</For>{rendered}</p>; }}"
+            ),
+            format!(
+                "function Panel({{ r }}: any) {{ return <p><i {{...{{ ref: r }}}}>b</i>{rendered}</p>; }}"
+            ),
+        ] {
+            assert_eq!(fixes(&body, site), [0], "{body} {site}");
+        }
+    }
+    // The typed shape: TypeScript accepts it, so the type layer does not withhold it.
+    let typed = "function Panel({ r }: { r?: (el: HTMLElement) => void }) { return <p><i ref={r}>b</i><u>{r ? 'y' : 'n'}</u></p>; }";
+    assert_eq!(
+        fixes(
+            typed,
+            "<Panel r={on() ? (keep as (el: HTMLElement) => void) : undefined} />"
+        ),
+        [0]
+    );
+    // A constant key too: the cheapest line to hold.
+    assert_eq!(
+        fixes(
+            "function Panel({ r, n }: any) { return <p><i ref={r}>b</i><u>{n ? 'y' : 'n'}</u></p>; }",
+            "<Panel r={keep} n={on()} />"
+        ),
+        [0]
+    );
+    // A spread gives the `ref` to the runtime, which calls it or drops it, never assigns it:
+    // a constant key keeps its fix there.
+    assert_eq!(
+        fixes(
+            "function Panel({ r, n }: any) { return <p><i {...{ ref: r }}>b</i><u>{n ? 'y' : 'n'}</u></p>; }",
+            "<Panel r={keep} n={on()} />"
+        ),
+        [1]
+    );
+}
+
+/// An expression container the compiler reads in an effect runs again at each change of what
+/// it reads: a key that follows a signal, moved there, runs code that ran once with the local
+/// at each write (`{Child({ x: open })}` creates a new `Child`, its state anew: the round-2
+/// review of #224's fix). Withheld where the local sits beside a call (the globals `String`,
+/// `Number`, `Boolean` and `Math`'s excepted), `new`, a tagged template, an assignment or
+/// `++`/`--` in a native element's attribute or child, or a fragment's child; an event
+/// handler's value is read once, at render, and keeps it.
+#[test]
+fn a_signal_key_beside_code_in_an_effect_withholds_the_fix() {
+    let fixes = |body: &str, site: &str| -> Vec<usize> {
+        let source = format!(
+            "import {{ createSignal }} from 'solid-js';\nconst [on, setOn] = createSignal(false);\nexport {{ setOn }};\nfunction Child(props) {{ return <i>{{String(props.x)}}</i>; }}\nconst cx = (v) => (v ? 'a' : 'b');\nconst t = (s, v) => s[0] + v;\nclass Foo {{ constructor(v) {{ this.v = v; }} }}\nlet saved;\n{body}\nexport const App = () => {site};"
+        );
+        check(RULE, &source)
+            .iter()
+            .map(|diagnostic| diagnostic.suggestions.len())
+            .collect()
+    };
+    let live = "<Panel open={!on()} />";
+    let bare = "<Panel open={on()} />";
+    for body in [
+        "function Panel({ open }) { return <p>{Child({ x: open })}</p>; }",
+        "function Panel({ open }) { const make = Child; return <p>{make({ x: open })}</p>; }",
+        "function Panel({ open }) { return <p>{open && Child({})}</p>; }",
+        "function Panel({ open }) { return <>{Child({ x: open })}</>; }",
+        "function Panel({ open }) { return <p class={cx(open)}>x</p>; }",
+        "function Panel({ open }) { return <p>{t`${open}`}</p>; }",
+        "function Panel({ open }) { return <p>{String(new Foo(open).v)}</p>; }",
+        "function Panel({ open }) { return <p title={(saved = open, 'x')} onClick={() => console.log(saved)}>x</p>; }",
+        "function Panel({ open }) { return <p>{String(open).toUpperCase()}</p>; }",
+    ] {
+        assert_eq!(fixes(body, live), [0], "{body}");
+        assert_eq!(fixes(body, bare), [0], "{body}");
+    }
+    for body in [
+        // Conversions by the globals, a nested element's own effect, a handler built once.
+        "function Panel({ open }) { return <p>{String(open)}{Math.max(Number(open), 0)}{Boolean(open) ? 'y' : 'n'}</p>; }",
+        "function Panel({ open }) { return <p>{Child({})}<b>{String(open)}</b></p>; }",
+        "function Panel({ open }) { const make = (v) => () => console.log(v); return <p onClick={make(open)}>{String(open)}</p>; }",
+    ] {
+        assert_eq!(fixes(body, live), [1], "{body}");
+        assert_eq!(fixes(body, bare), [1], "{body}");
+    }
+    // A key passed plain or constant: no effect tracks its moved read.
+    assert_eq!(
+        fixes(
+            "function Panel({ open, n }) { return <p>{Child({ x: open })}{String(n)}</p>; }",
+            "<Panel open=\"o\" n={on()} />"
+        ),
+        [1]
+    );
+    // A local `String` is no global's conversion.
+    assert_eq!(
+        fixes(
+            "function Panel({ open }) { const String = (v) => Child({ x: v }); return <p>{String(open)}</p>; }",
+            live
+        ),
+        [0]
+    );
+}
+
+/// A nested pattern in the parameter (`{ inbox: { value } }`) binds no local at its key: not
+/// proven, withheld.
+#[test]
+fn a_nested_parameter_pattern_withholds_the_fix() {
+    let source = format!(
+        "function Panel({{ inbox: {{ value }} }}) {{ return <p>{{value}}</p>; }}{}",
+        signal_site("<Panel inbox={{ value: s() }} />")
+    );
+    let diagnostics = check(RULE, &source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert!(diagnostics[0].suggestions.is_empty());
 }

@@ -47,6 +47,14 @@ pub enum Contract {
     /// - `changes` may name `reads`, no category: a call with no arguments made while
     ///   rendering (a getter's read) counts once however often it ran (a fix that reads a value
     ///   where it is used reads it there each time). Otherwise every call counts exactly.
+    /// - `changes` may name `dom-reads`, no category either, with `first_render_only`: what a
+    ///   handler reads of the DOM after the mount may differ where the runtime updated it, and
+    ///   nothing else. Before each event is dispatched, every attribute and text node the
+    ///   runtime's updates (`flush`) wrote since the mount is set back to what it held, so a
+    ///   handler reads the DOM the first render left (and its own writes, and the earlier
+    ///   handlers'). What it reads of signals, props, locals and stores, and every node the
+    ///   runtime inserted or removed, or a property no attribute reflects, stays as the update
+    ///   left it and is compared exactly, as are the first render, the server and hydration.
     /// - `absent_props`: the client also renders every root with no props (each `undefined`),
     ///   which must render the same where the original renders it without an error: the else
     ///   branches and defaults a stub (always there, always truthy) never reaches.
@@ -114,10 +122,15 @@ impl Contract {
         after_events: false,
     };
     /// [`Contract::SAME_FIRST_RENDER`], a read (a render-time call with no arguments) counted
-    /// once: a fix that reads a prop where it is used.
+    /// once, and a handler's read of what the runtime updated in the DOM since the mount not
+    /// compared (`dom-reads`): a fix that reads a prop where it is used. The update is the
+    /// fix's purpose: an attribute or a text node that now follows the prop shows its new value
+    /// to a handler reading it (`e.currentTarget.title`) after a write, where the original's
+    /// kept the first one. Only that read: a handler's read of the prop itself, or of a local
+    /// computed from it, is compared exactly (#224).
     pub const SAME_FIRST_RENDER_READS: Contract = Contract::Runtime {
         first_render_only: true,
-        changes: &["reads"],
+        changes: &["reads", "dom-reads"],
         renames: Renames::None,
         absent_props: true,
         after_events: false,
@@ -155,13 +168,13 @@ pub const DECLARED: &[Declared] = &[
         rule: "solid/reactivity",
         fix: "",
         contract: Contract::SAME_FIRST_RENDER_READS,
-        why: "the JSX shows the value captured when the component ran; read where the compiler tracks it, it shows the same first, then updates; read there, a getter runs once more (a read, counted once)",
+        why: "the JSX shows the value captured when the component ran; read where the compiler tracks it, it shows the same first, then updates; read there, a getter runs once more (a read, counted once); a handler reading the DOM an update changed reads the new value, the update the fix is for (dom-reads)",
     },
     Declared {
         rule: "solid/no-destructure",
         fix: "",
         contract: Contract::SAME_FIRST_RENDER_READS,
-        why: "destructured props are read once; read as `props.x` where used they show the same first, then update; read there, a getter runs once per use (a read, counted once)",
+        why: "destructured props are read once; read as `props.x` where used they show the same first, then update; read there, a getter runs once per use (a read, counted once); a handler reading the DOM an update changed reads the new value, the update the fix is for (dom-reads)",
     },
     Declared {
         rule: "solid/prefer-for",
@@ -1149,6 +1162,7 @@ pub fn run_pairs(pairs: &[Pair], threads: usize) -> (Vec<Option<Failure>>, Runti
                     absent_props,
                     calls_ordered: !changes.contains(&"order"),
                     reads_once: changes.contains(&"reads"),
+                    first_render_dom: changes.contains(&"dom-reads"),
                     after_events,
                 }
             })

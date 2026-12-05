@@ -511,11 +511,24 @@ class Run {
   // What a handler does itself, before the runtime applies any update (`flush`), is logged with
   // the dispatch: its console output and its direct DOM writes (a `MutationObserver`'s records,
   // taken before the flush), which `steps` keeps under `firstRender` too (`handlerEntries`).
+  //
+  // `firstRenderDom` (a contract declaring `dom-reads`): after each flush, the attributes and
+  // text nodes the runtime's update wrote are set back to what they held (the records' old
+  // values, newest first), so the next handler reads the DOM the first render and the handlers
+  // left. Nodes inserted or removed, and properties no attribute reflects, stay as updated.
   dispatchAll(container) {
     const bound = [...this.boundEvents].filter(type => type !== "click").sort();
     const elements = [...container.querySelectorAll("*")].slice(0, 64);
     const observer = new this.window.MutationObserver(() => {});
-    observer.observe(container, { subtree: true, childList: true, attributes: true, characterData: true });
+    const restore = !!this.options.fixCheck?.firstRenderDom;
+    observer.observe(container, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      characterData: true,
+      attributeOldValue: restore,
+      characterDataOldValue: restore,
+    });
     try {
       for (let index = 0; index < elements.length; index++) {
         const element = elements[index];
@@ -541,6 +554,10 @@ class Run {
           for (let at = start; at < this.entries.length; at++) this.handlerEntries.add(at);
           this.dispatching = null;
           this.flush();
+          if (restore) {
+            restoreUpdates(observer.takeRecords());
+            observer.takeRecords();
+          }
         }
       }
     } finally {
@@ -773,6 +790,22 @@ function normalizeFixCheck(text) {
   return text
     .replace(/(?<=[\s;<"]|^)(_hk|data-hk)=(\\?"[^"\\]*\\?"|&quot;[^&]*&quot;|[0-9A-Za-z#-]+)/g, "$1=#")
     .replace(/_\$(HY|gen)\.r\[(\\?")[^"\\]*\\?"\]/g, "_$$$1.r[#]");
+}
+
+// The attributes and text nodes the runtime's update wrote (`records`, a flush's), set back to
+// what they held before it, newest first (`firstRenderDom`). Inserted or removed nodes are
+// left as they are.
+function restoreUpdates(records) {
+  for (let at = records.length - 1; at >= 0; at--) {
+    const record = records[at];
+    if (record.type === "attributes") {
+      const { target, attributeName, attributeNamespace, oldValue } = record;
+      if (oldValue === null) target.removeAttributeNS(attributeNamespace, attributeName);
+      else target.setAttributeNS(attributeNamespace, attributeName, oldValue);
+    } else if (record.type === "characterData") {
+      record.target.data = record.oldValue ?? "";
+    }
+  }
 }
 
 // The records of a handler's own DOM writes, as `dom` shows them: each its kind, the written

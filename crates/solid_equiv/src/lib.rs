@@ -128,6 +128,12 @@ pub struct FixCase {
     /// scope or to each place it is used); otherwise every call counts exactly, so a
     /// render-time `props.init()` called twice shows.
     pub reads_once: bool,
+    /// With [`FixRun::first_render`]: before each event is dispatched, the attributes and
+    /// text nodes the runtime's updates wrote since the mount are set back to what they held,
+    /// so a handler reads the DOM the first render left (a contract that declares
+    /// `dom-reads`: a fix whose update an attribute now shows). Everything else a handler
+    /// reads stays as the update left it.
+    pub first_render_dom: bool,
     /// With [`FixRun::first_render`]: the DOM the events leave (every handler run, the
     /// runtime's updates applied) is compared too. For a fix whose rows must show what the
     /// original's show after an update, the elements kept or not (`solid/prefer-for`).
@@ -360,6 +366,7 @@ pub fn run_in(cases: &[CaseInput], config: &Config, build: Build) -> Vec<CaseRes
                             "absentProps": case.absent_props,
                             "callsOrdered": case.calls_ordered,
                             "readsOnce": case.reads_once,
+                            "firstRenderDom": case.first_render_dom,
                             "afterEvents": case.after_events,
                         });
                     }

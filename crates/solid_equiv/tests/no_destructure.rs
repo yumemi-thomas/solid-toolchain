@@ -946,6 +946,52 @@ export const App = () => <Mailbox inbox={{ value: "before" }} />;
         fixed: FIX,
         differs: false,
     },
+    // A native `ref` given the local: the compiler assigns a value that is no function
+    // (`r = el`), and the fix's `props.r = el` writes a getter that drops it, so the later read
+    // differs on the first render (the round-2 review of #224's fix). Withheld for every key.
+    Probe {
+        name: "ref-assigned",
+        once: r#"import { createSignal } from "solid-js";
+const [on, setOn] = createSignal(false);
+export { setOn };
+const keep = (el) => console.log("ref", el.tagName);
+function Panel({ r }) {
+  return <p><i ref={r}>b</i><u>{r ? "y" : "n"}</u></p>;
+}
+export const App = () => <Panel r={on() ? keep : undefined} />;
+"#,
+        fixed: r#"import { createSignal } from "solid-js";
+const [on, setOn] = createSignal(false);
+export { setOn };
+const keep = (el) => console.log("ref", el.tagName);
+function Panel(props) {
+  return <p><i ref={props.r}>b</i><u>{props.r ? "y" : "n"}</u></p>;
+}
+export const App = () => <Panel r={on() ? keep : undefined} />;
+"#,
+        differs: true,
+    },
+    // The same with a bare read of a signal holding `null` (main's #212 path).
+    Probe {
+        name: "ref-assigned-bare",
+        once: r#"import { createSignal } from "solid-js";
+const [el, setEl] = createSignal(null);
+export { setEl };
+function Panel({ r }) {
+  return <p><i ref={r}>b</i><u>{r ? "y" : "n"}</u></p>;
+}
+export const App = () => <Panel r={el()} />;
+"#,
+        fixed: r#"import { createSignal } from "solid-js";
+const [el, setEl] = createSignal(null);
+export { setEl };
+function Panel(props) {
+  return <p><i ref={props.r}>b</i><u>{props.r ? "y" : "n"}</u></p>;
+}
+export const App = () => <Panel r={el()} />;
+"#,
+        differs: true,
+    },
     // C1: a getter combining a signal's reads through operators that run no code (`!`, `===`,
     // `?:`, `??`) returns the same value, the same object, at every read until a reactive
     // write. The parameter fix is offered, and renders the same: each value read twice and
