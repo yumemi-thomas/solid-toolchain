@@ -717,7 +717,70 @@ const PROBES: &[Probe] = &[
         r#""base " + (read() ? "a\rb" : "off")"#,
         r#"["base ", read() ? "a\rb" : "off"]"#,
         Expect::Silent,
-    ),
+    ), // ---- Fact C7 (#70 item 3): a derived accessor's call reads its body (`Slots::derived`).
+    Probe {
+        declarations: "const on = () => read();",
+        ..probe(
+            "derived-plus",
+            r#""btn " + (on() ? "active" : "")"#,
+            r#"["btn ", on() ? "active" : ""]"#,
+            Expect::Reported,
+        )
+    },
+    Probe {
+        declarations: "const big = () => memo();",
+        ..probe(
+            "derived-memo-template",
+            r#"`btn ${big() ? "on" : "off"}`"#,
+            r#"["btn ", big() ? "on" : "off"]"#,
+            Expect::Reported,
+        )
+    },
+    Probe {
+        declarations: "const st = () => store.on;",
+        ..probe(
+            "derived-store-join",
+            r#"["base", st() ? "on" : ""].join(" ")"#,
+            r#"["base", st() ? "on" : ""]"#,
+            Expect::Reported,
+        )
+    },
+    Probe {
+        declarations: "const many = () => n() > 0;",
+        ..probe(
+            "derived-compare",
+            r#""btn " + (many() ? "many" : "")"#,
+            r#"["btn ", many() ? "many" : ""]"#,
+            Expect::Reported,
+        )
+    },
+    Probe {
+        declarations: "const ut = () => read(); untrack(ut);",
+        ..probe(
+            "derived-passed-to-untrack",
+            r#""btn " + (ut() ? "active" : "")"#,
+            r#"["btn ", ut() ? "active" : ""]"#,
+            Expect::Silent,
+        )
+    },
+    Probe {
+        declarations: "const inner = () => read(); const outer = () => inner();",
+        ..probe(
+            "derived-nested",
+            r#""btn " + (outer() ? "active" : "")"#,
+            r#"["btn ", outer() ? "active" : ""]"#,
+            Expect::Silent,
+        )
+    },
+    Probe {
+        declarations: "const [idle2] = createSignal(true); const off = () => idle2();",
+        ..probe(
+            "derived-never-written",
+            r#""btn " + (off() ? "active" : "")"#,
+            r#"["btn ", off() ? "active" : ""]"#,
+            Expect::Silent,
+        )
+    },
 ];
 
 /// The probe's module: the signals from the server's and the client's initial states, the

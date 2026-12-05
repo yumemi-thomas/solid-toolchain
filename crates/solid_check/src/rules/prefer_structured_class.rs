@@ -25,7 +25,9 @@
 //!   one). A read through `untrack`, closed data (`const o = { on: true } as const`,
 //!   `Object.freeze`, a stylesheet import under a host that attests its bundler), a parameter,
 //!   a prop, an unproven call, a memo over constants, a signal nothing writes: not `Yes`,
-//!   silent.
+//!   silent. A call of a derived accessor whose body makes such a read, whenever the call runs,
+//!   is one too (`Slots::derived`, fact C7: a `const` arrow with no parameter whose body is an
+//!   expression, used only by calls, called where it is initialized; #70 item 3).
 //! - **The same parts, written as a class array, leave the same class tokens in the same
 //!   order** (the printed text, FACTS2 P). The value is split into pieces: a template's quasis
 //!   and parts; a `+` chain's operands from the first one known to be a string (the operands
@@ -144,7 +146,7 @@ impl Check for PreferStructuredClass {
         let hydrates = config.hydratable.known() != Some(&false);
         if cx.depth().is_err()
             || !structured(cx, expression, hydrates)
-            || !cx.reruns(expression).is_yes()
+            || !reruns(cx, expression)
         {
             return;
         }
@@ -188,6 +190,14 @@ impl Check for PreferStructuredClass {
             cx.report(expression.span(), MESSAGE, Vec::new());
         }
     }
+}
+
+/// Whether `expression` re-runs on a change it reads (the evaluation fact): a certain read
+/// (`Reruns::Yes`, `Slots::certain`), or a derived accessor's call whose body makes one
+/// (`Slots::derived`, fact C7: `const placeOnTop = () => rect().y > h; … placeOnTop()`).
+fn reruns(cx: &CheckCx<'_, '_>, expression: &Expression<'_>) -> bool {
+    let slots = cx.slots(expression);
+    slots.certain.is_some() || slots.derived.is_some()
 }
 
 /// The plugin's trigger: a template or `+` holding a dynamic part, or a `.join(…)` call.

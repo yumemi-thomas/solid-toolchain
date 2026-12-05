@@ -894,3 +894,35 @@ fn a_long_piece_is_declined_before_it_is_read() {
         |source| assert_eq!(reports(source), 0),
     );
 }
+
+/// Fact C7 (#70 item 3): a call of a derived accessor whose body makes a changing read whenever
+/// it runs re-runs the class (`Slots::derived`); the shapes the fact declines stay silent.
+/// Runtime: `solid_equiv` `structured_class` `derived-*`.
+#[test]
+fn a_derived_accessors_call_re_runs_the_class() {
+    assert_reported(&[
+        r#"const on = () => active(); export const El = () => <div class={"btn " + (on() ? "active" : "")} />;"#,
+        r#"const big = () => memo(); export const El = () => <div class={`btn ${big() ? "on" : "off"}`} />;"#,
+        r#"const st = () => store.on; export const El = () => <div class={["base", st() ? "on" : ""].join(" ")} />;"#,
+        r#"export const El = () => { const many = () => n() > 1; return <div class={"btn " + (many() ? "many" : "")} />; };"#,
+        // The solid-devtools shape: declared beside the JSX in the same function.
+        r#"export const El = () => { const placeOnTop = () => n() > 2; return <div class={`name ${placeOnTop() ? "top" : "bottom"}`} />; };"#,
+    ]);
+    assert_silent(&[
+        // Passed to `untrack` or `createMemo`, exported, a `let`, a block body, one level only.
+        r#"const on = () => active(); untrack(on); export const El = () => <div class={"btn " + (on() ? "active" : "")} />;"#,
+        r#"const on = () => active(); const m2 = createMemo(on); export const El = () => <div class={"btn " + (on() ? "active" : "")} />;"#,
+        r#"export const on = () => active(); export const El = () => <div class={"btn " + (on() ? "active" : "")} />;"#,
+        r#"let on = () => active(); export const El = () => <div class={"btn " + (on() ? "active" : "")} />;"#,
+        r#"const on = () => { return active(); }; export const El = () => <div class={"btn " + (on() ? "active" : "")} />;"#,
+        r#"const inner = () => active(); const on = () => inner(); export const El = () => <div class={"btn " + (on() ? "active" : "")} />;"#,
+        // Its read on a branch the constants do not decide; nothing writes it.
+        r#"let x = Math.random() > 0.5; const on = () => (x ? active() : false); export const El = () => <div class={"btn " + (on() ? "active" : "")} />;"#,
+        r#"const [idle] = createSignal(true); const on = () => idle(); export const El = () => <div class={"btn " + (on() ? "active" : "")} />;"#,
+        // In a function declaration (hoisted: it may run before the binding is initialized).
+        r#"const on = () => active(); export function El() { return <div class={"btn " + (on() ? "active" : "")} />; }"#,
+        // Called with an argument, or through `?.`.
+        r#"const on = () => active(); export const El = () => <div class={"btn " + (on(1) ? "active" : "")} />;"#,
+        r#"const on = () => active(); export const El = () => <div class={"btn " + (on?.() ? "active" : "")} />;"#,
+    ]);
+}
