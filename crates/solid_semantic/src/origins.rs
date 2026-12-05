@@ -51,6 +51,7 @@
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
+use oxc_syntax::node::NodeId;
 use oxc_syntax::scope::{ScopeFlags, ScopeId};
 use oxc_syntax::symbol::SymbolId;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -365,6 +366,25 @@ impl Origins {
     /// What a rule needs where `.map` (which skips a hole) and a renderer that visits every
     /// index (Solid's `<For>`) must agree. The realm's built-ins are intact.
     pub fn dense_array(scoping: &Scoping, expression: &Expression<'_>) -> bool {
+        Self::dense(scoping, expression, None)
+    }
+
+    /// [`Origins::dense_array`], with each call of a method chain judged once over every
+    /// question that shares `memo` (a walk asking of each link of `a.f().g().h()` in turn
+    /// stays linear in the chain).
+    pub fn dense_array_memo(
+        scoping: &Scoping,
+        expression: &Expression<'_>,
+        memo: &mut FxHashMap<NodeId, bool>,
+    ) -> bool {
+        Self::dense(scoping, expression, Some(memo))
+    }
+
+    fn dense(
+        scoping: &Scoping,
+        expression: &Expression<'_>,
+        mut memo: Option<&mut FxHashMap<NodeId, bool>>,
+    ) -> bool {
         let Some(expression) = without_array_assertions(expression) else {
             return false;
         };
@@ -383,17 +403,25 @@ impl Origins {
         let Expression::CallExpression(call) = expression else {
             return false;
         };
-        match &call.callee {
+        if let Some(known) = memo.as_deref().and_then(|memo| memo.get(&call.node_id())) {
+            return *known;
+        }
+        solid_kernel::work::tick();
+        let dense = match &call.callee {
             Expression::StaticMemberExpression(member)
                 if !call.optional
                     && !member.optional
                     && member.property.name != "concat"
                     && ARRAY_RESULTS.contains(&member.property.name.as_str()) =>
             {
-                Self::dense_array(scoping, &member.object)
+                Self::dense(scoping, &member.object, memo.as_deref_mut())
             }
             _ => false,
+        };
+        if let Some(memo) = memo {
+            memo.insert(call.node_id(), dense);
         }
+        dense
     }
 
     /// Whether `expression`'s value is known to be an array (see the module documentation):

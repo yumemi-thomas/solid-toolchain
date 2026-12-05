@@ -284,6 +284,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::imports::{ImportKind, Imports};
 
+mod callbacks;
 mod function_use;
 mod kinds;
 
@@ -994,6 +995,17 @@ pub enum Scheduled {
     /// A component rendered by a tag ([`Role::Render`]): its setup runs when the JSX is
     /// created, which the compiler may defer (a getter a component reads, an effect).
     Render,
+    /// A row or branch function Solid calls ([`SolidComponent::maps`]; fact C4, only from
+    /// [`Calls::when`]): a function literal written as the only JSX child of a proven `For`
+    /// or `Repeat`, of a proven `Show` or of a `Match` its `Switch` holds (those two only when
+    /// it declares a parameter), or as `mapArray`'s map function (`Mapped(For)`: `For` is
+    /// `mapArray` over its children). Solid calls it once per row (or branch) it creates,
+    /// when the list (or condition) is computed: lazily for `For` and `mapArray` (when the
+    /// returned accessor is first read, while the holder runs or later), when created and at
+    /// each later change for the others; under a fresh owner for the row, and untracked: what
+    /// its own code reads, no computation observes (the row is not re-run for it). The JSX it
+    /// returns compiles to effects of its own, which are tracked.
+    Mapped(SolidComponent),
 }
 
 /// One of Solid 2.0.4's built-in components (`solid-js`, re-exported by `@solidjs/web`), by
@@ -1050,6 +1062,22 @@ struct Row {
     props: &'static [(&'static str, ReadIn)],
     /// Every other prop: handed out with the rest, or (`None`) never read.
     rest: Option<ReadIn>,
+    /// Whether it calls a function given as its JSX children as a row or branch function
+    /// ([`SolidComponent::maps`]).
+    maps: Option<Mapper>,
+}
+
+/// Which function children a Solid component calls as a row or branch function
+/// ([`SolidComponent::maps`], [`Scheduled::Mapped`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mapper {
+    /// Any function: `For` hands its children to `mapArray`, which calls them per row
+    /// (`map(item, index)`); `Repeat` calls `c(index)` whenever `typeof c === "function"`.
+    Any,
+    /// Only a function that declares a parameter (`child.length > 0`: one before any default
+    /// or rest): `Show` and a `Match` its `Switch` reads call it with the condition's value (or
+    /// an accessor of it); a function with no parameter is handed out as the value itself.
+    WithParameter,
 }
 
 /// The table ([`SolidComponent::reads`]): the one place a component's name, its props and
@@ -1061,12 +1089,14 @@ const TABLE: [Row; 12] = {
         name: &'static str,
         props: &'static [(&'static str, ReadIn)],
         rest: Option<ReadIn>,
+        maps: Option<Mapper>,
     ) -> Row {
         Row {
             component,
             name,
             props,
             rest,
+            maps,
         }
     }
     [
@@ -1080,11 +1110,13 @@ const TABLE: [Row; 12] = {
                 ("fallback", OwnMemo),
             ],
             None,
+            Some(Mapper::WithParameter),
         ),
         row(
             SolidComponent::Switch,
             "Switch",
             &[("children", OwnMemo), ("fallback", OwnMemo)],
+            None,
             None,
         ),
         row(
@@ -1096,6 +1128,7 @@ const TABLE: [Row; 12] = {
                 ("children", PassedOn),
             ],
             Some(PassedOn),
+            Some(Mapper::WithParameter),
         ),
         row(
             SolidComponent::For,
@@ -1107,6 +1140,7 @@ const TABLE: [Row; 12] = {
                 ("fallback", Lazy),
             ],
             None,
+            Some(Mapper::Any),
         ),
         row(
             SolidComponent::Repeat,
@@ -1118,11 +1152,13 @@ const TABLE: [Row; 12] = {
                 ("fallback", Eager),
             ],
             None,
+            Some(Mapper::Any),
         ),
         row(
             SolidComponent::Errored,
             "Errored",
             &[("children", Eager), ("fallback", Eager)],
+            None,
             None,
         ),
         row(
@@ -1130,11 +1166,13 @@ const TABLE: [Row; 12] = {
             "Loading",
             &[("children", Eager), ("fallback", Eager), ("on", Eager)],
             None,
+            None,
         ),
         row(
             SolidComponent::Reveal,
             "Reveal",
             &[("children", Eager), ("order", Eager), ("collapsed", Eager)],
+            None,
             None,
         ),
         row(
@@ -1142,11 +1180,13 @@ const TABLE: [Row; 12] = {
             "Dynamic",
             &[("component", Eager)],
             Some(PassedOn),
+            None,
         ),
         row(
             SolidComponent::Portal,
             "Portal",
             &[("mount", Eager), ("children", Eager)],
+            None,
             None,
         ),
         row(
@@ -1154,11 +1194,13 @@ const TABLE: [Row; 12] = {
             "NoHydration",
             &[("children", Eager)],
             None,
+            None,
         ),
         row(
             SolidComponent::Hydration,
             "Hydration",
             &[("children", Eager)],
+            None,
             None,
         ),
     ]
@@ -1218,6 +1260,22 @@ impl SolidComponent {
     /// Its row: the props it reads by name, and where ([`SolidComponent::reads`]).
     pub fn props(self) -> &'static [(&'static str, ReadIn)] {
         self.row().props
+    }
+
+    /// Which function given as its JSX children it calls as a row or branch function
+    /// ([`Scheduled::Mapped`]), held to `solid-js` 2.0.4's builds (`solid.dev.js`,
+    /// `solid.js`, `server.js`) by `solid_equiv/tests/pure_writes.rs`:
+    ///
+    /// | Component | Calls its children |
+    /// | --- | --- |
+    /// | `For` | any function: `mapArray(() => props.each, props.children, …)` calls it once per row it creates |
+    /// | `Repeat` | any function: `typeof c === "function" ? c(index) : c`, per index |
+    /// | `Show` | a function with a parameter (`child.length > 0`), in its value memo, under `untrack` |
+    /// | `Match` | the same, in its `Switch`'s memo (only a `Match` the `Switch` holds: [`SolidComponent::trusted`]) |
+    ///
+    /// `None` for every other component.
+    pub fn maps(self) -> Option<Mapper> {
+        self.row().maps
     }
 
     /// Whether its own memo reads the props its JSX children hand out ([`ReadIn::PassedOn`]):
@@ -1696,6 +1754,10 @@ pub struct Calls {
     /// How each function is used ([`Calls::function_use`]), by `FnId`; empty when nothing is
     /// decided (an opaque module).
     function_uses: Vec<FunctionUse>,
+    /// The callbacks [`Calls::when`] may decide (fact C4), and its answers, decided on its
+    /// first question.
+    candidates: callbacks::Candidates,
+    refined: std::sync::OnceLock<FxHashMap<FnId, When>>,
 }
 
 impl Calls {
@@ -1769,6 +1831,7 @@ impl Calls {
             sealing: None,
             members: Vec::new(),
             classes: Vec::new(),
+            c4: callbacks::Recorded::default(),
         };
         walk.visit_program(program);
         walk.finish()
@@ -2674,6 +2737,9 @@ struct Flow {
     switches: u32,
     /// Inside so many `try` blocks (not their `catch` or `finally`).
     tries: u32,
+    /// Inside so many JSX elements or fragments (their attributes and children), whose
+    /// expressions the compiler may wrap in getters or effects: not run where written.
+    jsx: u32,
     /// Inside the props or children of so many component elements that are not Solid's own
     /// control flow ([`Site::props`]).
     props: u32,
@@ -2816,6 +2882,8 @@ struct Walk<'s> {
     /// static block or static initializer, no computed key, no decorator, no `extends`), and
     /// their binding.
     classes: Vec<(FnId, SymbolId)>,
+    /// What [`Calls::when`] decides (fact C4, `callbacks`).
+    c4: callbacks::Recorded,
 }
 
 /// What the walk found that may hold a function nothing runs ([`Calls::dormant`]).
@@ -4328,6 +4396,7 @@ impl<'a> Visit<'a> for Walk<'_> {
             false,
             false,
         );
+        self.record_array_callback(call);
         walk::walk_call_expression(self, call);
     }
 
@@ -4387,6 +4456,7 @@ impl<'a> Visit<'a> for Walk<'_> {
                         self.classify(init, UseKind::Alias(symbol), None);
                         self.pend(init, Pending::Bound(symbol));
                         if self.scoping.symbol_flags(symbol).is_const_variable() {
+                            self.record_built_array(symbol, init);
                             self.recorder.object(symbol, init);
                             if let Expression::ObjectExpression(object) = strip(init) {
                                 self.sealing = Some((object.node_id(), symbol));
@@ -4768,9 +4838,11 @@ impl<'a> Visit<'a> for Walk<'_> {
         let switch = foreign == 0 && component.is_some_and(SolidComponent::reads_children_props);
         let saved = self.flow.switch_children;
         let saved_contained = self.flow.contained;
+        self.record_mapped(element, proven, saved);
         self.flow.switch_children = false;
         self.flow.contained = false;
         self.flow.uncertain += 1;
+        self.flow.jsx += 1;
         let receiver = match name {
             JSXElementName::IdentifierReference(identifier) if foreign == 1 => identifier
                 .reference_id
@@ -4809,6 +4881,7 @@ impl<'a> Visit<'a> for Walk<'_> {
             self.visit_jsx_closing_element(closing);
         }
         self.flow.uncertain -= 1;
+        self.flow.jsx -= 1;
     }
 
     fn visit_jsx_fragment(&mut self, fragment: &JSXFragment<'a>) {
@@ -4816,6 +4889,7 @@ impl<'a> Visit<'a> for Walk<'_> {
         // fragment's value, which may reach another module (merge gate 5, B7).
         let uncontained = u32::from(!self.flow.contained);
         self.flow.uncertain += 1;
+        self.flow.jsx += 1;
         for child in &fragment.children {
             let expression = matches!(
                 child,
@@ -4832,6 +4906,7 @@ impl<'a> Visit<'a> for Walk<'_> {
             self.flow.props -= extra;
         }
         self.flow.uncertain -= 1;
+        self.flow.jsx -= 1;
     }
 
     // A `Match` inside `{…}` among a `Switch`'s children may hand its props to anything the
@@ -5701,6 +5776,7 @@ impl Walk<'_> {
             solid_jsx: host.solid_jsx,
         };
         let mut derive = function_use::Derive::new(&self.recorder, functions.len());
+        let mut by_name: Vec<(FnId, SymbolId, Scheduled, FnId)> = Vec::new();
         for (index, raw) in self.uses.iter().enumerate() {
             solid_kernel::work::tick();
             let call = raw.link.map(|link| &self.calls[link as usize]);
@@ -5761,7 +5837,25 @@ impl Walk<'_> {
                 UseKind::Tag { .. } | UseKind::JsxAttribute => {
                     escape(&mut functions, id, Escape::Jsx);
                 }
-                // Passed to a function by name: only a literal written in place has a role.
+                // Passed to a function by name: only a literal written in place has a role
+                // (fact C4 decides a `const` used only so: [`Calls::when`]).
+                UseKind::Argument { index: 0, .. } => {
+                    escape(&mut functions, id, Escape::Passed);
+                    let record = &self.calls[raw.link.expect("recorded") as usize];
+                    let cleanup = primitives.get(&record.node).is_some_and(|call| {
+                        call.proven && call.primitive == SolidPrimitive::OnCleanup
+                    });
+                    let role = if cleanup {
+                        Some(Scheduled::Cleanup)
+                    } else {
+                        record.host
+                    };
+                    if let Some(role) = role
+                        && scoping.symbol_flags(raw.symbol).is_const_variable()
+                    {
+                        by_name.push((id, raw.symbol, role, used.from));
+                    }
+                }
                 UseKind::Argument { .. } => escape(&mut functions, id, Escape::Passed),
                 UseKind::Typeof => {}
                 UseKind::Write => escape(&mut functions, id, Escape::Reassigned),
@@ -5837,6 +5931,41 @@ impl Walk<'_> {
             primitive.callbacks.sort_unstable();
             primitive.literals.sort_unstable();
         }
+
+        // Fact C4's candidates ([`Calls::when`]): nothing in an opaque module.
+        let c4 = if opaque {
+            callbacks::Candidates::default()
+        } else {
+            let recorded = std::mem::take(&mut self.c4);
+            let by_node = &self.by_node;
+            let mut mapped: Vec<(FnId, SolidComponent)> = recorded
+                .mapped
+                .iter()
+                .filter_map(|(node, component)| Some((*by_node.get(node)?, *component)))
+                .collect();
+            // `mapArray(list, fn)`: `For`'s own mapper.
+            for &(function, call, index) in &literals {
+                solid_kernel::work::tick();
+                if index == 1
+                    && primitives.get(&call).is_some_and(|call| {
+                        // Indexed as written: no spread may shift it.
+                        call.proven && call.primitive == SolidPrimitive::MapArray && !call.spread
+                    })
+                {
+                    mapped.push((function, SolidComponent::For));
+                }
+            }
+            callbacks::Candidates {
+                mapped,
+                array: recorded
+                    .array
+                    .iter()
+                    .filter_map(|(node, receiver)| Some((*by_node.get(node)?, *receiver)))
+                    .collect(),
+                built: recorded.built,
+                by_name,
+            }
+        };
 
         // Sites by target and by source: counting sorts, linear.
         let count = functions.len();
@@ -6330,6 +6459,8 @@ impl Walk<'_> {
             bundled: host.bundled,
             solid_jsx: host.solid_jsx,
             function_uses,
+            candidates: c4,
+            refined: std::sync::OnceLock::new(),
         }
     }
 }

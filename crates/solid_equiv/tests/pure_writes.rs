@@ -23,6 +23,13 @@
 //!   [`Scheduled::Timer`] ⇒ none is; and what [`Scheduled`]'s roles document (an eager memo and
 //!   a render effect's halves run while the holder does, an effect's effect half at the flush,
 //!   a cleanup at disposal).
+//! - **When callbacks run** (fact C4, `Calls::when`). A second module: [`When::Now`] for an
+//!   array method's callback on an array the realm made ⇒ every run is while the holder runs;
+//!   a `const` function passed by name to a timer, `queueMicrotask` or `onCleanup` ⇒ the
+//!   literal's role ([`Scheduled::Timer`] and [`Scheduled::Microtask`] never with the holder,
+//!   [`Scheduled::Cleanup`] at disposal); [`Scheduled::Mapped`] ⇒ the row or branch function
+//!   runs, and what its own code reads no computation observes (untracked), as
+//!   [`SolidComponent::maps`] documents for `For`, `Repeat`, `Show`, `Match` and `mapArray`.
 //!
 //! Needs Node and `pnpm install`, like the harness's other tests.
 #![cfg(feature = "harness")]
@@ -859,5 +866,177 @@ fn when_functions_run_agrees_with_the_development_build() {
         failures.join("\n"),
         ran.trace,
         ran.errors
+    );
+}
+
+/// Fact C4's module: array callbacks, by-name callbacks and mapped rows, each logging when it
+/// runs and (`__r`) whether a computation observes its own reads.
+const TIMING_C4: &str = r#"import { createRoot, createSignal, onCleanup, mapArray, For, Repeat, Show, Switch, Match } from "solid-js";
+__enter("module");
+const [n, setN] = createSignal(0);
+const [list, setList] = createSignal([1]);
+let mapped;
+const App = () => {
+  __enter("App");
+  [1, 2].forEach(() => __t("forEach"));
+  [1].map(() => __t("map"));
+  Object.keys({ a: 1 }).filter(() => __t("filter"));
+  Array.from([1], () => __t("from"));
+  const items = [3, 1];
+  items.sort((a, b) => (__t("sort"), a - b));
+  [1].reduce((a) => (__t("reduce"), a), 0);
+  const tick = () => __t("by-name timer");
+  setTimeout(tick);
+  const micro = () => __t("by-name microtask");
+  queueMicrotask(micro);
+  const tidy = () => __t("by-name cleanup");
+  onCleanup(tidy);
+  mapped = mapArray(list, (x) => (__t("mapArray row"), __r("mapArray row"), n(), x));
+  const out = <div>
+    <For each={list()}>{(x) => (__t("For row"), __r("For row"), n(), x)}</For>
+    <Repeat count={1}>{(i) => (__t("Repeat row"), __r("Repeat row"), n(), i)}</Repeat>
+    <Show when={n() + 1}>{(v) => (__t("Show branch"), __r("Show branch"), n(), v())}</Show>
+    <Show when={n() + 1} keyed>{(v) => (__t("Show keyed"), __r("Show keyed"), n(), v)}</Show>
+    <Switch><Match when={n() + 1}>{(v) => (__t("Match branch"), __r("Match branch"), n(), v())}</Match></Switch>
+  </div>;
+  __leave("App");
+  return out;
+};
+export const after = () => { setList([1, 2]); mapped(); setN(1); };
+let disposeRoot;
+createRoot((d) => {
+  disposeRoot = d;
+  return <App />;
+});
+export const dispose = () => disposeRoot();
+__leave("module");
+"#;
+
+/// Each function of [`TIMING_C4`], by the key it logs: what `Calls::when` must say.
+const TIMED_C4: &[(&str, &str)] = &[
+    ("forEach", "now"),
+    ("map", "now"),
+    ("filter", "now"),
+    ("from", "now"),
+    ("sort", "now"),
+    ("reduce", "now"),
+    ("by-name timer", "Timer"),
+    ("by-name microtask", "Microtask"),
+    ("by-name cleanup", "Cleanup"),
+    ("mapArray row", "Mapped(For)"),
+    ("For row", "Mapped(For)"),
+    ("Repeat row", "Mapped(Repeat)"),
+    ("Show branch", "Mapped(Show)"),
+    ("Show keyed", "Mapped(Show)"),
+    ("Match branch", "Mapped(Match)"),
+];
+
+#[test]
+#[ignore = "needs Node and `pnpm install`"]
+fn when_callbacks_run_agrees_with_the_development_build() {
+    let ran = run_dev(&[("timing c4".to_owned(), TIMING_C4.to_owned())]);
+    let ran = &ran[0];
+    assert!(ran.errors.is_empty(), "{:?}", ran.errors);
+    let allocator = Allocator::default();
+    let document = Document::new(TIMING_C4, "probe.tsx");
+    let module = solid_syntax::parse(&allocator, &document).expect("the module parses");
+    let scoping = build_scoping(&module);
+    let imports = Imports::find(&module.program);
+    let calls = Calls::find(&module.program, &scoping, &imports, Host::SOLID);
+    let mut failures = Vec::new();
+    let runs = |key: &str| -> Vec<(&str, Vec<&str>)> {
+        ran.trace
+            .iter()
+            .filter_map(|entry| {
+                let (logged, rest) = entry.split_once('@')?;
+                let (phase, holders) = rest.split_once('|')?;
+                (logged == key).then(|| (phase, holders.split(',').collect()))
+            })
+            .collect()
+    };
+    for (key, expected) in TIMED_C4 {
+        let at = TIMING_C4
+            .find(&format!("__t(\"{key}\")"))
+            .unwrap_or_else(|| panic!("{key} is in the module"));
+        let id = calls.enclosing(at as u32);
+        let when = calls.when(id);
+        let says = match when {
+            When::Now => "now".to_owned(),
+            When::Scheduled(role) => format!("{role:?}"),
+            When::Unknown(why) => format!("{why:?}"),
+        };
+        if says != *expected {
+            failures.push(format!(
+                "{key}: the fact says {when:?}, expected {expected}"
+            ));
+        }
+        // Opt-in: `Calls::runs` keeps its answer.
+        if !matches!(calls.runs(id).when, When::Unknown(Unrun::Escapes(_))) {
+            failures.push(format!(
+                "{key}: `runs` changed to {:?}",
+                calls.runs(id).when
+            ));
+        }
+        let runs = runs(key);
+        if runs.is_empty() {
+            failures.push(format!("{key}: never ran"));
+        }
+        let with_app = |run: &(&str, Vec<&str>)| run.1.contains(&"App");
+        match when {
+            When::Now if !runs.iter().all(with_app) => {
+                failures.push(format!("{key}: `Now`, but it ran as {runs:?}"));
+            }
+            When::Scheduled(Scheduled::Timer | Scheduled::Microtask)
+                if runs.iter().any(|run| run.1 != [""]) =>
+            {
+                failures.push(format!("{key}: never with its holder, but ran as {runs:?}"));
+            }
+            When::Scheduled(Scheduled::Cleanup)
+                if !runs.iter().all(|run| run.0 == "dispose" && !with_app(run)) =>
+            {
+                failures.push(format!("{key}: a cleanup, but ran as {runs:?}"));
+            }
+            When::Scheduled(Scheduled::Mapped(_)) => {
+                let tracked: Vec<&String> = ran
+                    .reads
+                    .iter()
+                    .filter(|read| {
+                        read.split_once('@').is_some_and(|(logged, phase)| {
+                            logged == *key && phase.ends_with("+tracked")
+                        })
+                    })
+                    .collect();
+                if !tracked.is_empty() {
+                    failures.push(format!(
+                        "{key}: a row, but its own read was tracked: {tracked:?}"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    // A row is not re-run for what its own code reads: one `For` row per item (the second
+    // item's created after `setList`), however `n` changes.
+    let for_rows = runs("For row").len();
+    if for_rows != 2 {
+        failures.push(format!(
+            "For row: ran {for_rows} times, expected one per item (2)"
+        ));
+    }
+    // The keyed branch runs again for a new condition value; the non-keyed one does not (the
+    // value stays truthy).
+    if runs("Show keyed").len() != 2 || runs("Show branch").len() != 1 {
+        failures.push(format!(
+            "Show: keyed ran {:?}, non-keyed {:?}",
+            runs("Show keyed"),
+            runs("Show branch")
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "{}\ntrace: {:?}\nreads: {:?}",
+        failures.join("\n"),
+        ran.trace,
+        ran.reads
     );
 }

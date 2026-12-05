@@ -4321,3 +4321,403 @@ fn what_is_narrowed_is_found_only_when_asked() {
     assert!(first > 200, "{first}");
     assert!(again < 10, "{again}");
 }
+
+// ---- Fact C4: when callbacks run (`Calls::when`) ---------------------------------------------
+
+/// What `Calls::when` says of the function holding `marker`, beside what `Calls::runs` says
+/// (C4 is opt-in: `Calls::runs` keeps its answer for every function).
+fn when_and_runs(
+    f: &Facts,
+    marker: &str,
+) -> (solid_semantic::calls::When, solid_semantic::calls::When) {
+    let id = f.at(marker);
+    (f.calls.when(id), f.calls.runs(id).when)
+}
+
+#[test]
+fn c4_mapped_rows_and_branches() {
+    use solid_semantic::calls::{Escape, Scheduled, SolidComponent, Unrun, When};
+    let f = facts(
+        "import { For, Repeat, Show, Switch, Match, mapArray, createSignal, createMemo } from 'solid-js';
+const [list] = createSignal([1]);
+export function App(props) {
+  const m = mapArray(list, (x) => 'mapArray');
+  createMemo(() => mapArray(list, (x) => 'inMemo'));
+  mapArray(...[list, list], (x) => 'shifted');
+  return <div>
+    <For each={list()}>{(x) => 'for'}</For>
+    <Repeat count={2}>{() => 'repeat'}</Repeat>
+    <Show when={list()}>{(v) => 'show'}</Show>
+    <Show when={list()} keyed>{(v) => 'keyed'}</Show>
+    <Show when={list()}>{() => 'noParameter'}</Show>
+    <Show when={list()}>{(v = 1) => 'defaulted'}</Show>
+    <Show when={list()}>{(...v) => 'rest'}</Show>
+    <Switch><Match when={list()}>{(v) => 'match'}</Match></Switch>
+    <Switch><Match when={list()}>{() => 'matchNoParameter'}</Match></Switch>
+    <span>{(<Match when={list()}>{(v) => 'stray'}</Match>)}</span>
+    <For each={list()}> {(x) => 'spaced'}</For>
+    <For each={list()} {...props}>{(x) => 'spread'}</For>
+    <For each={list()} children={(x) => 'attribute'} />
+    <For each={list()}>{async (x) => 'async'}</For>
+    <For each={list()}>{function* (x) { 'generator'; }}</For>
+    <For each={list()}>{(x) => 'two'}{(x) => 'children'}</For>
+    <For each={list()}>
+      {/* a comment */}
+      {(x) => 'commented'}
+    </For>
+    <Box>{(x) => 'foreign'}</Box>
+  </div>;
+}",
+    );
+    for (marker, component) in [
+        ("'mapArray'", SolidComponent::For),
+        ("'inMemo'", SolidComponent::For),
+        ("'for'", SolidComponent::For),
+        ("'repeat'", SolidComponent::Repeat),
+        ("'show'", SolidComponent::Show),
+        ("'keyed'", SolidComponent::Show),
+        ("'match'", SolidComponent::Match),
+        ("'commented'", SolidComponent::For),
+    ] {
+        let (when, runs) = when_and_runs(&f, marker);
+        assert_eq!(
+            when,
+            When::Scheduled(Scheduled::Mapped(component)),
+            "{marker}"
+        );
+        assert!(
+            matches!(runs, When::Unknown(Unrun::Escapes(_))),
+            "{marker}: `runs` keeps its answer, {runs:?}"
+        );
+    }
+    for marker in [
+        "'shifted'",
+        "'noParameter'",
+        "'defaulted'",
+        "'rest'",
+        "'matchNoParameter'",
+        "'stray'",
+        "'spaced'",
+        "'spread'",
+        "'attribute'",
+        "'async'",
+        "'generator'",
+        "'two'",
+        "'children'",
+        "'foreign'",
+    ] {
+        let (when, runs) = when_and_runs(&f, marker);
+        assert_eq!(when, runs, "{marker}: not decided, `runs`' answer");
+        assert!(matches!(when, When::Unknown(_)), "{marker}: {when:?}");
+    }
+    // A local `For`, `For` from elsewhere, an unresolved import: not Solid's.
+    for source in [
+        "const For = (props) => props.children;\nconst e = <For each={[1]}>{(x) => 'local'}</For>;",
+        "import { For } from './for';\nconst e = <For each={[1]}>{(x) => 'local'}</For>;",
+    ] {
+        let f = facts(source);
+        let (when, runs) = when_and_runs(&f, "'local'");
+        assert_eq!(when, runs, "{source}");
+    }
+    let f = facts_in(
+        "import { For } from 'solid-js';\nconst e = <For each={[1]}>{(x) => 'local'}</For>;",
+        Host::UNKNOWN,
+    );
+    let (when, runs) = when_and_runs(&f, "'local'");
+    assert_eq!(when, runs);
+    // A row function also called by name is not only a row.
+    let f = facts(
+        "import { For } from 'solid-js';\nconst e = <For each={[1]}>{function row(x) { 'named'; return x ? row(0) : 1; }}</For>;",
+    );
+    let (when, _) = when_and_runs(&f, "'named'");
+    assert!(matches!(when, When::Unknown(_)), "{when:?}");
+    // The escape stays what it was.
+    let f =
+        facts("import { For } from 'solid-js';\nconst e = <For each={[1]}>{(x) => 'row'}</For>;");
+    assert_eq!(f.calls.get(f.at("'row'")).escape, Some(Escape::Other));
+}
+
+#[test]
+fn c4_array_callbacks_on_arrays_made_by_the_realm() {
+    use solid_semantic::calls::{Escape, Unrun, When};
+    let f = facts(
+        "import { createSignal } from 'solid-js';
+const [count] = createSignal(0);
+export const shared = [1];
+class MyArray extends Array { map(f) { setTimeout(f); return this; } }
+export function App(props) {
+  [1, 2].forEach(() => 'literal');
+  Object.keys(props).map(() => 'keys');
+  Array.from(props.items, () => 'from');
+  [3, 1].sort((a, b) => (count(), 'sort'));
+  [1].reduce(() => 'reduce', 0);
+  [1].filter(() => true).map(() => 'chained');
+  const xs = [1, 2];
+  xs.map(() => 'const');
+  const read = [1];
+  read.length;
+  read.map(() => 'withRead');
+  const twice = [1, 2];
+  twice.map(() => 'twice1');
+  twice.filter(() => 'twice2');
+  shared.map(() => 'exported');
+  const passed = [1];
+  register(passed);
+  passed.map(() => 'passed');
+  const patched = [1];
+  patched.map = (f) => setTimeout(f);
+  patched.map(() => 'patched');
+  let reassignable = [1];
+  reassignable.map(() => 'let');
+  var hoisted = [1];
+  hoisted.map(() => 'var');
+  const sub = new MyArray();
+  sub.map(() => 'subclass');
+  MyArray.from([1], () => 'subFrom');
+  const asserted = props.items as number[];
+  asserted.map(() => 'asserted');
+  (props.items as number[]).map(() => 'cast');
+  const sometimes = props.on ? [1] : props.items;
+  sometimes.map(() => 'paths');
+  const named = () => 'named';
+  [1].map(named);
+  [2].map(named);
+  [1].forEach(async () => 'async');
+  [1]?.map(() => 'optional');
+  [1].map?.(() => 'optionalCall');
+  [1].map(...[() => 'spread']);
+  [1].forEach(() => [2].forEach(() => 'nested'));
+  [1].forEach((x) => 'first', props.self);
+  const proto = [1];
+  Object.setPrototypeOf(proto, MyArray.prototype);
+  proto.map(() => 'prototype');
+  const sorted = [2, 1];
+  register(sorted.sort());
+  sorted.map(() => 'returnedReceiver');
+  return <ul onClick={() => [1].forEach(() => 'handler')}>{[1].map(() => 'jsx')}<Box items={[1].map(() => 'prop')} /></ul>;
+}
+function shadowed(Array) { Array.from([1], () => 'shadowed'); }",
+    );
+    for marker in [
+        "'literal'",
+        "'keys'",
+        "'from'",
+        "'sort'",
+        "'reduce'",
+        "'chained'",
+        "'const'",
+        "'withRead'",
+        "'nested'",
+        "'first'",
+        "'handler'",
+    ] {
+        let (when, runs) = when_and_runs(&f, marker);
+        assert_eq!(when, When::Now, "{marker}");
+        assert_eq!(
+            runs,
+            When::Unknown(Unrun::Escapes(Escape::Passed)),
+            "{marker}: `runs` keeps its answer"
+        );
+        assert!(f.calls.sites(f.at(marker)).is_empty(), "{marker}");
+    }
+    for marker in [
+        "'twice1'",
+        "'twice2'",
+        "'exported'",
+        "'passed'",
+        "'patched'",
+        "'let'",
+        "'var'",
+        "'subclass'",
+        "'subFrom'",
+        "'asserted'",
+        "'cast'",
+        "'paths'",
+        "'named'",
+        "'async'",
+        "'optional'",
+        "'optionalCall'",
+        "'spread'",
+        "'prototype'",
+        "'returnedReceiver'",
+        "'jsx'",
+        "'prop'",
+        "'shadowed'",
+    ] {
+        let (when, runs) = when_and_runs(&f, marker);
+        assert_eq!(when, runs, "{marker}: not decided, `runs`' answer");
+        assert_ne!(when, When::Now, "{marker}");
+    }
+    // An opaque module decides nothing.
+    let f = facts("eval('');\n[1].forEach(() => 'opaque');");
+    let (when, runs) = when_and_runs(&f, "'opaque'");
+    assert_eq!(when, runs);
+}
+
+#[test]
+fn c4_by_name_callbacks_used_nowhere_else() {
+    use solid_semantic::calls::{Scheduled, When};
+    let f = facts(
+        "import { onCleanup } from 'solid-js';
+export const shared = () => 'exported';
+setTimeout(shared);
+const outer = () => 'outer';
+export function App() {
+  const tick = () => 'tick';
+  setTimeout(tick);
+  const tidy = function () { 'tidy'; };
+  onCleanup(tidy);
+  const micro = () => 'micro';
+  queueMicrotask(micro);
+  const seen = () => 'seen';
+  new ResizeObserver(seen);
+  const repeated = () => 'repeated';
+  setInterval(repeated, 10);
+  const twice = () => 'twice';
+  setTimeout(twice);
+  twice();
+  let later = () => 'let';
+  onCleanup(later);
+  let reassigned = () => 'reassigned';
+  reassigned = () => 0;
+  onCleanup(reassigned);
+  function declared() { 'declared'; }
+  setTimeout(declared);
+  const aliased = () => 'aliased';
+  const alias = aliased;
+  setTimeout(alias);
+  const second = () => 'second';
+  setTimeout(() => 0, second);
+  const registered = () => 'registered';
+  register(registered);
+  const asyncTimer = async () => 'asyncTimer';
+  setTimeout(asyncTimer);
+  setTimeout(outer);
+  const nested = () => 'nested';
+  const inner = () => setTimeout(nested);
+  inner();
+}
+function shadow(setTimeout) { const t = () => 'shadow'; setTimeout(t); }",
+    );
+    for (marker, role) in [
+        ("'tick'", Scheduled::Timer),
+        ("'tidy'", Scheduled::Cleanup),
+        ("'micro'", Scheduled::Microtask),
+        ("'seen'", Scheduled::Observer),
+        ("'repeated'", Scheduled::Timer),
+        // As a literal written in place: the role, `async` or not.
+        ("'asyncTimer'", Scheduled::Timer),
+    ] {
+        let (when, runs) = when_and_runs(&f, marker);
+        assert_eq!(when, When::Scheduled(role), "{marker}");
+        assert!(matches!(runs, When::Unknown(_)), "{marker}: {runs:?}");
+    }
+    for marker in [
+        "'exported'",
+        "'outer'",
+        "'twice'",
+        "'let'",
+        "'reassigned'",
+        "'declared'",
+        "'aliased'",
+        "'second'",
+        "'registered'",
+        "'nested'",
+        "'shadow'",
+    ] {
+        let (when, runs) = when_and_runs(&f, marker);
+        assert_eq!(when, runs, "{marker}: not decided, `runs`' answer");
+    }
+}
+
+/// `Calls::when` decides every candidate on its first question: the same answers whichever
+/// function is asked first.
+#[test]
+fn c4_answers_do_not_depend_on_the_order_of_questions() {
+    let source = "import { For, onCleanup } from 'solid-js';
+export function App() {
+  [1].forEach(() => 'array');
+  const tidy = () => 'tidy';
+  onCleanup(tidy);
+  return <div><For each={[1]}>{(x) => 'row'}</For></div>;
+}";
+    let markers = ["'array'", "'tidy'", "'row'"];
+    let forward = facts(source);
+    let forward: Vec<_> = markers
+        .iter()
+        .map(|marker| forward.calls.when(forward.at(marker)))
+        .collect();
+    let backward = facts(source);
+    let mut reversed: Vec<_> = markers
+        .iter()
+        .rev()
+        .map(|marker| backward.calls.when(backward.at(marker)))
+        .collect();
+    reversed.reverse();
+    assert_eq!(forward, reversed);
+}
+
+/// The one shape that could cost more than its candidates: many array callbacks on one binding
+/// with many uses (each binding's uses are read once).
+#[test]
+fn c4_array_receivers_are_linear() {
+    scaling::assert_linear(
+        "Calls::when, array callbacks on one binding",
+        500,
+        |n| {
+            let mut source = String::from("export function App() {\n  const xs = [1];\n");
+            for _ in 0..n {
+                source.push_str("  xs.length;\n");
+            }
+            for _ in 0..n {
+                source.push_str("  xs.map(() => 1);\n");
+            }
+            source.push_str("}\n");
+            parsed(source)
+        },
+        |module| {
+            let calls = Calls::find(
+                module.program,
+                &module.scoping,
+                &module.imports,
+                Host::SOLID,
+            );
+            calls
+                .ids()
+                .filter(|&id| calls.when(id) == solid_semantic::calls::When::Now)
+                .count()
+        },
+    );
+}
+
+/// A method chain whose every link takes a callback: each link's receiver is judged once
+/// (`Origins::dense_array_memo`), not re-walked down the chain at every call (the scaling
+/// gate's `check siblings/mapped-filter-chain@show-callback`).
+#[test]
+fn c4_array_chains_are_linear() {
+    scaling::assert_linear(
+        "Calls::when, a chain of array callbacks",
+        // Short chains: a debug build's parser and walks recurse once per link.
+        64,
+        |n| {
+            let mut source = String::from("export function App() {\n  return [1]");
+            for _ in 0..n {
+                source.push_str(".filter(() => 1)");
+            }
+            source.push_str(";\n}\n");
+            parsed(source)
+        },
+        |module| {
+            let calls = Calls::find(
+                module.program,
+                &module.scoping,
+                &module.imports,
+                Host::SOLID,
+            );
+            calls
+                .ids()
+                .filter(|&id| calls.when(id) == solid_semantic::calls::When::Now)
+                .count()
+        },
+    );
+}
