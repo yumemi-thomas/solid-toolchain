@@ -419,7 +419,7 @@ impl<'a> Visit<'a> for Scan {
 }
 
 /// The steps a caller accepts ([`Oracle::allow`]): the step's kind and its expression.
-pub type Allow = dyn Fn(&Kind, &Expression<'_>) -> bool;
+pub type Allow<'c> = dyn Fn(&Kind, &Expression<'_>) -> bool + 'c;
 
 /// The effects oracle over one module (module documentation).
 pub struct Oracle<'s> {
@@ -442,11 +442,14 @@ pub struct Oracle<'s> {
     /// expression, or the optional chain holding it), a member read ([`Kind::Getter`]) or its
     /// key's conversion ([`Kind::Conversion`], with the member expression, or the optional
     /// chain holding it). Asked only once every part the step evaluates first (its object,
-    /// key, callee, arguments) is pure: accepting a step accepts that step alone. After an
-    /// accepted step of an optional chain, what follows in the chain runs only where it did not
+    /// key, callee, arguments) is pure: accepting a step accepts that step alone. An identifier
+    /// read as an expression that is a global's lookup ([`Kind::Global`]) or a binding not
+    /// proven initialized ([`Kind::Uninitialized`]) is asked too, with the identifier (a
+    /// `typeof` operand, an update's or an assignment's target never is). After an accepted
+    /// step of an optional chain, what follows in the chain runs only where it did not
     /// short-circuit. What the caller accepts is its own claim: the answer is then "the first
     /// step not accepted". `None` accepts nothing.
-    pub allow: Option<&'s Allow>,
+    pub allow: Option<&'s Allow<'s>>,
 }
 
 /// A step that may stop the walk: `Err` holds the first evaluation not pure.
@@ -767,7 +770,15 @@ impl Walk<'_, '_> {
                 }
                 Ok(())
             }
-            Expression::Identifier(identifier) => self.identifier(identifier),
+            // A read the walk does not prove pure: a global's lookup, a binding not proven
+            // initialized. The caller may accept it (`Oracle::allow`); any other kind stops.
+            Expression::Identifier(identifier) => match self.identifier(identifier) {
+                Err(Runs {
+                    kind: kind @ (Kind::Global(_) | Kind::Uninitialized),
+                    ..
+                }) => self.unless_allowed(kind, expression),
+                step => step,
+            },
             Expression::ParenthesizedExpression(inner) => self.expression(&inner.expression),
             Expression::TSAsExpression(inner) => self.expression(&inner.expression),
             Expression::TSSatisfiesExpression(inner) => self.expression(&inner.expression),

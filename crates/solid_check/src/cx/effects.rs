@@ -96,7 +96,12 @@ impl Effects<'_, '_, '_> {
 
     /// The oracle for `ask`, with the steps the caller accepts (`Oracle::allow`), handed to
     /// `run`: its answers are the caller's own, never kept.
-    pub fn allowing<R>(&self, ask: Ask, allow: &Allow, run: impl FnOnce(&Oracle<'_>) -> R) -> R {
+    pub fn allowing<R>(
+        &self,
+        ask: Ask,
+        allow: &Allow<'_>,
+        run: impl FnOnce(&Oracle<'_>) -> R,
+    ) -> R {
         self.with(ask, Some(allow), run)
     }
 
@@ -114,7 +119,12 @@ impl Effects<'_, '_, '_> {
         answer
     }
 
-    fn with<R>(&self, ask: Ask, allow: Option<&Allow>, run: impl FnOnce(&Oracle<'_>) -> R) -> R {
+    fn with<R>(
+        &self,
+        ask: Ask,
+        allow: Option<&Allow<'_>>,
+        run: impl FnOnce(&Oracle<'_>) -> R,
+    ) -> R {
         let cx = self.cx;
         let context = cx.shared.effects.context.get_or_init(|| {
             if cx.depth().is_err() {

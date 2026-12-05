@@ -838,14 +838,21 @@ every one tested reported and not reported, every fix applied and re-checked):
   store's member at a path the module writes, a rendered component's prop (not one constant at
   every render site, `CheckCx::parameter_member_constant`); not when the code
   before the `await` may read the same source under any name (Solid tracks the source, not the
-  name): it names the binding or a plain alias of it (`const q = props`, `const get = s`:
-  `Calls::canonical`), or may run code the module declares: calls it (a derived function, a
-  helper, a memo, a local object's method) or reads a member of a non-source binding it declares
-  (a getter, a `merge`/`omit` props object's); not an import's or a global's, unless the source
-  escaped the module (it, or a function that reads it, is passed, stored, returned, exported or
-  handed to a component's props; for a store, also a member of it passed on, not only converted:
-  a nested proxy; `Calls::escaped_sources`), when code the module does not see
-  may read it. Solid 2.0.4 tracks an async function's reads only until it awaits. No fix.
+  name). The effects oracle (`CheckCx::effects`, every build) follows that code to the
+  `await` and accepts only: a read of a binding it does not prove initialized, which names it
+  (with its plain alias, `const get = s`: `Calls::canonical`; a read rooted at either is
+  silent); a call of a plain signal's accessor (`Calls::plain`: a derived or optimistic
+  signal's, a memo's, run code); code the module does not see (a global's lookup, a call, `new`,
+  tagged template or member read rooted at a global or an import, the `await` of such code's
+  value), and then only when the source did not escape the module (it, or a function that reads
+  it, is passed, stored, returned, exported or handed to a component's props; for a store, also
+  a member of it passed on, not only converted: a nested proxy; `Calls::escaped_sources`). Any
+  other step it stops at silences the computation: a call of the module's code (a derived
+  function, a helper, a memo, a local object's method), a member read of a binding the module
+  declares (a getter, a `merge`/`omit` props object's), of a store or the props (a getter a
+  render site wrote), a conversion, JSX, a class, a loop, `try`, an undecided branch, an `await`
+  of another value (its `then` may be a getter the module wrote); also a compute function
+  whose parameters are not plain names. Solid 2.0.4 tracks an async function's reads only until it awaits. No fix.
   A third kind: a member of a rendered component's props object (the parameter, `merge`/`omit`
   of it, an alias) assigned or updated, the object itself the target's object (not a member of a
   member, `delete` or a destructuring target, nor a write the modes fact proves never runs in

@@ -2029,6 +2029,14 @@ impl Calls {
             && self.plain_signals.contains(&symbol)
     }
 
+    /// Whether `symbol` is a plain signal's accessor: a proven `createSignal` given a value,
+    /// never a function, its accessor bound in the tuple as a plain `const`. A call of it reads
+    /// that signal alone and runs no code of the module's (a derived signal's runs its
+    /// function; a memo's, an optimistic signal's, are not this). Constant time.
+    pub fn plain(&self, symbol: SymbolId) -> bool {
+        !self.opaque && (self.plain_signals.contains(&symbol) || self.setterless.contains(&symbol))
+    }
+
     /// Whether the accessor `getter` is a plain signal's given a primitive literal first:
     /// [`Calls::held`] answers once [`Calls::never`] proves it never changes. Constant time.
     pub fn holds_literal(&self, getter: SymbolId) -> bool {

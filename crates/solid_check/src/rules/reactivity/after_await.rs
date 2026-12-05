@@ -9,7 +9,8 @@
 //!
 //! - **The computation**: the first argument, written in place, of a proven `createMemo`, or of
 //!   a proven `createEffect`/`createRenderEffect` given its effect function too (the compute
-//!   function): an `async` arrow or function expression, not a generator
+//!   function): an `async` arrow or function expression, not a generator, whose parameters
+//!   are plain names (a default or a pattern runs in the tracked part, and only on some runs)
 //!   ([`Calls::primitive`](solid_semantic::Calls::primitive), `PrimitiveCall::proven`).
 //! - **After an `await`**: the read is in a top-level statement of the function's body that
 //!   follows a top-level statement that awaits whenever it completes (`await x;`, or one
@@ -28,40 +29,46 @@
 //!     callback over constant data; the parameter the component's only props object, never
 //!     written nor handed on; asked last, of a read about to be reported).
 //! - **Not read before**: Solid tracks the source, not the name, so the code before the
-//!   `await` (the statements before it and the awaited statement, at most [`PREFIX`] nodes; a
-//!   larger one is not looked at: silent) must not possibly read it, under any name:
-//!   - it names no binding the read is rooted at, nor one of its plain aliases (`const q =
-//!     props`, `const get = s`, `let q = st` never written:
-//!     [`Calls::canonical`](solid_semantic::Calls::canonical), both ways);
-//!   - it runs no code of the module's (silent for the whole computation, whatever the source):
-//!     - no call, `new` or tagged template whose callee is rooted at a binding the module
-//!       declares, but a signal's accessor (which reads only itself, named above). A derived
-//!       function (`const url = () => props.p`), a helper, a memo (which runs again on its own
-//!       sources) or a method of a local object may read the source;
-//!     - no member read of a binding the module declares that is not a source (`o.v`): a
-//!       getter (`{ get v() { return s(); } }`, a `merge`/`omit` props object's) may read any
-//!       signal, memo, store or prop.
+//!   `await` (the statements before it and the awaited statement, up to the `await`) must not
+//!   possibly read it, under any name. The effects oracle ([`CheckCx::effects`], every build,
+//!   a resuming `await` not counted) answers what that code runs; it accepts only these steps
+//!   (`Oracle::allow`), and anything else it stops at silences the whole computation:
+//!   - the read of a binding it does not prove initialized (`Kind::Uninitialized`: it throws,
+//!     or reads the binding, which runs nothing): the binding is named, with the binding it
+//!     plainly aliases ([`Calls::canonical`](solid_semantic::Calls::canonical)), and a read
+//!     rooted at either is silent. An ambient one (`declare`) is a global's lookup, below;
+//!   - a call of a plain signal's accessor, by name or through a plain alias
+//!     ([`Calls::plain`](solid_semantic::Calls::plain)): it reads that signal alone, named as
+//!     above. A memo's, a derived or optimistic signal's, run code the module wrote;
+//!   - code the module does not see: a global's lookup (`Kind::Global`: its accessor, if
+//!     any), and a call, `new`, tagged template or member read whose callee, tag or object is
+//!     rooted (through members and calls) at a global or an import;
+//!   - the `await` itself, of such code's value (`await fetch(url)`, `await api.get()`):
+//!     resolving it reads its `then` (or a promise's `constructor`) at once, a getter of that
+//!     code's; its `then` runs later, from a microtask, untracked. An `await` of a primitive
+//!     literal runs nothing (the oracle's `Pure`); of anything else (a local object, an
+//!     accessor's value), a getter the module wrote may run: silent.
 //!
-//!     An import's or a global's callee or object does not count here;
-//!   - when it runs code the module does not see (a call of a global's or an import's, or of a
-//!     callee that is no name, or a member read of one), the source did not escape the module
-//!     ([`CheckCx::escaped`], `Calls::escaped_sources`: neither it nor a function whose code
-//!     reads it is passed, stored, returned, exported or handed to a component's props). Code
-//!     the module does not see reaches a source of it only through such an escape, or by being
-//!     handed it in the prefix, which names it. `await fetch(url)` with nothing escaped is
-//!     still reported.
+//!   When code the module does not see may run, the source must not have escaped the module
+//!   ([`CheckCx::escaped`], `Calls::escaped_sources`: neither it nor a function whose code
+//!   reads it is passed, stored, returned, exported or handed to a component's props). Code
+//!   the module does not see reaches a source of it only through such an escape. `await
+//!   fetch(url)` with nothing escaped is still reported.
 //!
-//!   The prefix is walked once (a set of symbols and two flags); the escaped sources are one
-//!   linear pass per module, asked only for a computation whose prefix runs foreign code.
+//!   The oracle walks the code before the `await` once, in evaluation order, and stops at its
+//!   first step not accepted; the escaped sources are one linear pass per module, asked only
+//!   for a computation whose code before the `await` runs foreign code.
 //!
 //! The message states only what is always true: this read, after an `await`, does not make
 //! the computation run again. No fix: moving a read before the `await` changes when it, and
 //! its getter, runs, which is not provably the same program but for the freshness.
 
+use std::cell::{Cell, RefCell};
+
 use oxc_ast::ast::{
-    ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, CallExpression, Class,
-    Expression, Function, IdentifierReference, JSXElement, JSXFragment, MemberExpression,
-    NewExpression, SimpleAssignmentTarget, Statement, TaggedTemplateExpression, UnaryExpression,
+    ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, AwaitExpression, CallExpression,
+    ChainElement, Class, Expression, FormalParameters, Function, IdentifierReference, JSXElement,
+    JSXFragment, MemberExpression, SimpleAssignmentTarget, Statement, UnaryExpression,
     UnaryOperator,
 };
 use oxc_ast_visit::{Visit, walk};
@@ -71,13 +78,16 @@ use oxc_syntax::scope::ScopeFlags;
 use rustc_hash::FxHashSet;
 use solid_kernel::Span;
 use solid_semantic::calls::{Changes, SolidPrimitive, Tracked};
+use solid_semantic::effects::{Ask, Builds, Effect, Kind, Runs};
 
 use crate::CheckCx;
 
-/// The most nodes the code before the `await` is walked for (nested functions included);
-/// past it the computation is not looked at. Bounds the walk of a prefix that holds other
-/// computations' functions, which their own checks walk again.
-const PREFIX: usize = 256;
+/// What the code before the `await` is asked: its own evaluation, in every build; an `await`
+/// that resumes (of a primitive literal) runs nothing there.
+const ASK: Ask = Ask {
+    builds: Builds::Every,
+    suspends: false,
+};
 
 /// The after-`await` kind (see the module documentation) for the call `call`.
 pub(super) fn after_await(cx: &mut CheckCx<'_, '_>, call: &CallExpression<'_>) {
@@ -90,23 +100,26 @@ pub(super) fn after_await(cx: &mut CheckCx<'_, '_>, call: &CallExpression<'_>) {
     else {
         return;
     };
-    let statements = match argument.without_parentheses() {
+    let (parameters, statements) = match argument.without_parentheses() {
         Expression::ArrowFunctionExpression(arrow) if arrow.r#async => match &arrow.body {
-            ArrowFunctionBody::FunctionBody(body) => &body.statements,
+            ArrowFunctionBody::FunctionBody(body) => (&arrow.params, &body.statements),
             _ => return,
         },
         Expression::FunctionExpression(function) if function.r#async && !function.generator => {
             let Some(body) = &function.body else {
                 return;
             };
-            &body.statements
+            (&function.params, &body.statements)
         }
         _ => return,
     };
-    let Some(at) = statements.iter().position(suspends) else {
+    let Some(at) = statements
+        .iter()
+        .position(|statement| awaited(statement).is_some())
+    else {
         return;
     };
-    if at + 1 == statements.len() {
+    if at + 1 == statements.len() || !plain(parameters) {
         return;
     }
     let what = {
@@ -130,21 +143,10 @@ pub(super) fn after_await(cx: &mut CheckCx<'_, '_>, call: &CallExpression<'_>) {
     if cx.depth().is_err() {
         return;
     }
-    // What the code before the `await` names.
-    let mut prefix = Prefix {
-        cx,
-        named: FxHashSet::default(),
-        runs: false,
-        foreign: false,
-        nodes: 0,
-    };
-    for statement in &statements[..=at] {
-        prefix.visit_statement(statement);
-    }
-    if prefix.nodes > PREFIX || prefix.runs {
+    // What the code before the `await` may read a source through.
+    let Some(Prefix { named, foreign }) = prefix(cx, &statements[..=at]) else {
         return;
-    }
-    let Prefix { named, foreign, .. } = prefix;
+    };
     // The reads after it.
     let mut reads = Reads {
         cx,
@@ -185,22 +187,176 @@ pub(super) fn after_await(cx: &mut CheckCx<'_, '_>, call: &CallExpression<'_>) {
     }
 }
 
-/// Whether a top-level statement of an async function's body awaits whenever it completes:
-/// `await x;`, or a declaration of one declarator `… = await x`.
-fn suspends(statement: &Statement<'_>) -> bool {
-    match statement {
-        Statement::ExpressionStatement(statement) => matches!(
-            statement.expression.without_parentheses(),
-            Expression::AwaitExpression(_)
-        ),
-        Statement::VariableDeclaration(declaration) => {
-            matches!(declaration.declarations.as_slice(), [declarator]
-            if matches!(
-                declarator.init.as_ref().map(Expression::without_parentheses),
-                Some(Expression::AwaitExpression(_))
-            ))
+/// The `await` a top-level statement of an async function's body ends with whenever it
+/// completes: `await x;`, or a declaration of one declarator `… = await x`.
+fn awaited<'s, 'a>(statement: &'s Statement<'a>) -> Option<&'s AwaitExpression<'a>> {
+    let expression = match statement {
+        Statement::ExpressionStatement(statement) => &statement.expression,
+        Statement::VariableDeclaration(declaration) => match declaration.declarations.as_slice() {
+            [declarator] => declarator.init.as_ref()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match expression.without_parentheses() {
+        Expression::AwaitExpression(expression) => Some(expression),
+        _ => None,
+    }
+}
+
+/// Whether every parameter is a plain name: no default, no pattern, no rest.
+fn plain(parameters: &FormalParameters<'_>) -> bool {
+    parameters.rest.is_none()
+        && parameters.items.iter().all(|parameter| {
+            parameter.initializer.is_none() && parameter.pattern.is_binding_identifier()
+        })
+}
+
+/// What the code before the `await` may read a source through (see the module documentation).
+struct Prefix {
+    /// The bindings it reads that the oracle does not prove initialized, and the plain signals
+    /// it calls, each with the binding it aliases.
+    named: FxHashSet<SymbolId>,
+    /// It may run code the module does not see.
+    foreign: bool,
+}
+
+/// The effects oracle's answer for `statements` (the code before the `await`, the awaiting
+/// statement last), with the steps the module documentation lists accepted: `None` when it
+/// stops at any other.
+fn prefix(cx: &CheckCx<'_, '_>, statements: &[Statement<'_>]) -> Option<Prefix> {
+    let named = RefCell::new(FxHashSet::default());
+    let foreign = Cell::new(false);
+    let name = |symbol: SymbolId| {
+        let mut named = named.borrow_mut();
+        named.insert(symbol);
+        named.insert(cx.calls().canonical(symbol));
+    };
+    let allow = |kind: &Kind, expression: &Expression<'_>| match kind {
+        Kind::Global(_) => {
+            foreign.set(true);
+            true
+        }
+        Kind::Uninitialized => {
+            let Expression::Identifier(identifier) = expression else {
+                return false;
+            };
+            let Some(symbol) = symbol(cx, identifier) else {
+                return false;
+            };
+            if cx
+                .facts
+                .scoping
+                .symbol_flags(symbol)
+                .contains(SymbolFlags::Ambient)
+            {
+                foreign.set(true);
+            } else {
+                name(symbol);
+            }
+            true
+        }
+        Kind::Call | Kind::New | Kind::TaggedTemplate | Kind::Getter => {
+            if *kind == Kind::Call
+                && let Some(accessor) = accessor(cx, expression)
+            {
+                name(accessor);
+                true
+            } else if foreign_root(cx, expression) {
+                foreign.set(true);
+                true
+            } else {
+                false
+            }
         }
         _ => false,
+    };
+    let effect = cx
+        .effects()
+        .allowing(ASK, &allow, |oracle| oracle.statements(statements));
+    match effect {
+        Effect::Pure => {}
+        // The `await` itself, of code's value the module does not see.
+        Effect::Runs(Runs {
+            span,
+            kind: Kind::Thenable,
+        }) if statements
+            .last()
+            .and_then(awaited)
+            .is_some_and(|awaited| awaited.span == span && foreign_root(cx, &awaited.argument)) =>
+        {
+            foreign.set(true);
+        }
+        Effect::Runs(_) => return None,
+    }
+    Some(Prefix {
+        named: named.into_inner(),
+        foreign: foreign.get(),
+    })
+}
+
+/// The binding `identifier` resolves to; `None` for a global.
+fn symbol(cx: &CheckCx<'_, '_>, identifier: &IdentifierReference<'_>) -> Option<SymbolId> {
+    cx.facts
+        .scoping
+        .get_reference(identifier.reference_id.get()?)
+        .symbol_id()
+}
+
+/// The binding `call` (a call, or the optional chain holding one) calls, when its callee is a
+/// plain signal's accessor by name or through a plain alias ([`Calls::plain`]
+/// (solid_semantic::Calls::plain)).
+fn accessor(cx: &CheckCx<'_, '_>, call: &Expression<'_>) -> Option<SymbolId> {
+    let callee = match call {
+        Expression::CallExpression(call) => &call.callee,
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::CallExpression(call) => &call.callee,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let Expression::Identifier(identifier) = callee.get_inner_expression() else {
+        return None;
+    };
+    let symbol = symbol(cx, identifier)?;
+    cx.calls()
+        .plain(cx.calls().canonical(symbol))
+        .then_some(symbol)
+}
+
+/// Whether `expression` is rooted, through members' objects, callees and tags, at a name that
+/// is a global or an import: what its step runs is code the module does not see. Not
+/// `arguments`, which no binding declares: inside a function it is that function's arguments
+/// (the computation's previous value, which the module made).
+fn foreign_root(cx: &CheckCx<'_, '_>, mut expression: &Expression<'_>) -> bool {
+    loop {
+        expression = expression.get_inner_expression();
+        expression = match expression {
+            Expression::Identifier(identifier) => {
+                return match symbol(cx, identifier) {
+                    None => identifier.name != "arguments",
+                    Some(symbol) => cx
+                        .facts
+                        .scoping
+                        .symbol_flags(symbol)
+                        .contains(SymbolFlags::Import),
+                };
+            }
+            Expression::CallExpression(call) => &call.callee,
+            Expression::NewExpression(new) => &new.callee,
+            Expression::TaggedTemplateExpression(tagged) => &tagged.tag,
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(call) => &call.callee,
+                element => match element.as_member_expression() {
+                    Some(member) => member.object(),
+                    None => return false,
+                },
+            },
+            expression => match expression.as_member_expression() {
+                Some(member) => member.object(),
+                None => return false,
+            },
+        };
     }
 }
 
@@ -234,137 +390,6 @@ fn changes(cx: &CheckCx<'_, '_>, read: &Read) -> bool {
                     .timing()
                     .is_some_and(|timing| timing.changes(cx.settled(), read.root))
         }
-    }
-}
-
-/// What the code before the `await` may read a source through, nested functions included, up
-/// to [`PREFIX`] nodes (see the module documentation).
-struct Prefix<'c, 'x, 'y> {
-    cx: &'c CheckCx<'x, 'y>,
-    /// The bindings it names, and the binding each one aliases
-    /// ([`Calls::canonical`](solid_semantic::Calls::canonical)).
-    named: FxHashSet<SymbolId>,
-    /// It may run code of the module's: a call of it, or a member read that may be a getter.
-    runs: bool,
-    /// It may run code the module does not see: a call of a global's or an import's (or of a
-    /// callee that is no name), or a member read of one (a getter).
-    foreign: bool,
-    nodes: usize,
-}
-
-impl Prefix<'_, '_, '_> {
-    /// The binding `expression` names, through member chains (`a.b.c` → `a`).
-    fn root(&self, mut expression: &Expression<'_>) -> Option<SymbolId> {
-        loop {
-            expression = expression.without_parentheses();
-            match expression {
-                Expression::Identifier(identifier) => {
-                    return self
-                        .cx
-                        .facts
-                        .scoping
-                        .get_reference(identifier.reference_id.get()?)
-                        .symbol_id();
-                }
-                _ => expression = expression.as_member_expression()?.object(),
-            }
-        }
-    }
-
-    /// The binding `expression` is rooted at, when the module declares it (not an import; an
-    /// unresolved root is a global).
-    fn declared(&self, expression: &Expression<'_>) -> Option<SymbolId> {
-        self.root(expression).filter(|&symbol| {
-            !self
-                .cx
-                .facts
-                .scoping
-                .symbol_flags(symbol)
-                .contains(SymbolFlags::Import)
-        })
-    }
-
-    /// A call, `new` or tagged template of `callee`: code of the module's unless its root is
-    /// unresolved (a global), an import, or a signal's accessor called by name.
-    fn called(&mut self, callee: &Expression<'_>) {
-        if self.runs {
-            return;
-        }
-        let Some(symbol) = self.declared(callee) else {
-            // A global's or an import's, or not a name (`(a || b)()`, `f()()`): code this
-            // module does not see may run, and read what the module handed out.
-            self.foreign = true;
-            return;
-        };
-        let accessor = matches!(callee.without_parentheses(), Expression::Identifier(_))
-            && self.cx.calls().tracked(symbol) == Some(Tracked::Accessor);
-        if !accessor {
-            self.runs = true;
-        }
-    }
-}
-
-impl<'a> Visit<'a> for Prefix<'_, '_, '_> {
-    fn enter_node(&mut self, _: oxc_ast::AstKind<'a>) {
-        solid_kernel::work::tick();
-        self.nodes += 1;
-    }
-
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if self.nodes <= PREFIX {
-            walk::walk_statement(self, statement);
-        }
-    }
-
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if self.nodes <= PREFIX {
-            walk::walk_expression(self, expression);
-        }
-    }
-
-    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
-        if let Some(symbol) = identifier
-            .reference_id
-            .get()
-            .and_then(|reference| self.cx.facts.scoping.get_reference(reference).symbol_id())
-        {
-            self.named.insert(symbol);
-            self.named.insert(self.cx.calls().canonical(symbol));
-        }
-    }
-
-    fn visit_member_expression(&mut self, member: &MemberExpression<'a>) {
-        // The innermost member of a chain: its object is the root's own value.
-        if !self.runs
-            && let Expression::Identifier(_) = member.object().without_parentheses()
-        {
-            match self.declared(member.object()) {
-                Some(symbol) => {
-                    if self.cx.calls().tracked(symbol).is_none() {
-                        self.runs = true;
-                    }
-                }
-                // A global's or an import's member: its getter is code this module does not
-                // see.
-                None => self.foreign = true,
-            }
-        }
-        walk::walk_member_expression(self, member);
-    }
-
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        self.called(&call.callee);
-        walk::walk_call_expression(self, call);
-    }
-
-    fn visit_new_expression(&mut self, new: &NewExpression<'a>) {
-        self.called(&new.callee);
-        walk::walk_new_expression(self, new);
-    }
-
-    fn visit_tagged_template_expression(&mut self, tagged: &TaggedTemplateExpression<'a>) {
-        self.called(&tagged.tag);
-        walk::walk_tagged_template_expression(self, tagged);
     }
 }
 

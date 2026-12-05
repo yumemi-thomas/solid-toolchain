@@ -35,7 +35,7 @@ fn first_with(source: &str, name: &str, asked: Asked) -> Option<(Kind, String)> 
                 if matches!(&call.callee, oxc_ast::ast::Expression::Identifier(callee)
                     if callee.name == "accessor"))
     };
-    let allow: Option<&Allow> = if asked.allow_accessor {
+    let allow: Option<&Allow<'_>> = if asked.allow_accessor {
         Some(&accessor)
     } else {
         None
@@ -44,7 +44,7 @@ fn first_with(source: &str, name: &str, asked: Asked) -> Option<(Kind, String)> 
 }
 
 /// [`first`] with the steps `allow` accepts.
-fn first_allowing(source: &str, allow: &Allow) -> Option<(Kind, String)> {
+fn first_allowing(source: &str, allow: &Allow<'_>) -> Option<(Kind, String)> {
     first_in(source, "test.tsx", Asked::default(), Some(allow))
 }
 
@@ -52,7 +52,7 @@ fn first_in(
     source: &str,
     name: &str,
     asked: Asked,
-    allow: Option<&Allow>,
+    allow: Option<&Allow<'_>>,
 ) -> Option<(Kind, String)> {
     let source = if asked.script {
         source.to_owned()
@@ -488,6 +488,44 @@ fn allowed_steps_continue() {
         ),
         Some((Kind::Call, "other()".to_owned()))
     );
+    // An identifier read the walk does not prove pure is asked too, with the identifier: a
+    // global's lookup, a binding not proven initialized. Accepted, the walk goes on.
+    let names = |kind: &Kind, expression: &oxc_ast::ast::Expression<'_>| {
+        matches!(kind, Kind::Global(_) | Kind::Uninitialized)
+            && matches!(expression, oxc_ast::ast::Expression::Identifier(_))
+    };
+    assert_eq!(
+        first_allowing(
+            "function probe() { fetch; later; o.k; } let later = 1; const o = {};",
+            &names
+        ),
+        Some((Kind::Getter, "o.k".to_owned()))
+    );
+    // Never a `typeof` operand, an update's or an assignment's target: their step is not the
+    // read alone.
+    for (source, kind, step) in [
+        (
+            "function probe() { later++; } let later = 1;",
+            Kind::Uninitialized,
+            "later",
+        ),
+        (
+            "function probe() { later += 1; } let later = 1;",
+            Kind::Uninitialized,
+            "later",
+        ),
+        (
+            "function probe() { typeof missing; }",
+            Kind::Getter,
+            "missing",
+        ),
+    ] {
+        assert_eq!(
+            first_allowing(source, &names),
+            Some((kind, step.to_owned())),
+            "{source}"
+        );
+    }
 }
 
 /// A classic script's top-level `var` is the global object's property: its read is a getter,
