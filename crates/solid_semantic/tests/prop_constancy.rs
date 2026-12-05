@@ -30,6 +30,7 @@ fn constancy(source: &str, name: &str, key: &str) -> (Constancy, Constancy) {
         values: &values,
         origins: &origins,
         imports: &imports,
+        program: Some(&module.program),
     };
     let evaluation = Evaluation::new();
     let analyzed = analyze(&module, Needs::JSX, &AnalysisOptions::default());
@@ -842,6 +843,7 @@ fn ask_all(source: &str, components: usize, props: usize) {
         values: &values,
         origins: &origins,
         imports: &imports,
+        program: Some(&module.program),
     };
     let evaluation = Evaluation::new();
     let analyzed = analyze(&module, Needs::JSX, &AnalysisOptions::default());
@@ -916,6 +918,7 @@ fn ask_marked(source: &str, count: usize, keys: usize) {
         values: &values,
         origins: &origins,
         imports: &imports,
+        program: Some(&module.program),
     };
     let evaluation = Evaluation::new();
     let analyzed = analyze(&module, Needs::JSX, &AnalysisOptions::default());

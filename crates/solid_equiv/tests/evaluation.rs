@@ -51,7 +51,7 @@ use solid_diff::{Input, InputKind};
 use solid_equiv::{Backend, CaseInput, Config, run};
 use solid_kernel::Document;
 use solid_semantic::calls::{Calls, Data, Host};
-use solid_semantic::evaluation::{Evaluation, Inputs, Reruns};
+use solid_semantic::evaluation::{Evaluation, Evidence, Inputs, Reruns, Slots};
 use solid_semantic::{Imports, Origins, Values, build_scoping};
 
 /// What every probe module declares before its own declarations.
@@ -90,7 +90,7 @@ const k = () => "k";
 const PHASES: [&str; 6] = ["s", "on", "label", "odd", "arr", "u"];
 
 /// The timer chain and the component (after the probe's own declarations).
-fn tail(expression: &str) -> String {
+fn tail(inner: &str, expression: &str) -> String {
     format!(
         r#"const __states: any[] = [true, false, 0, 1, "", "x", null, undefined, true, false];
 const __phases: [string, (v: any, k: number) => void][] = [
@@ -113,6 +113,7 @@ const __step = () => {{
 }};
 setTimeout(__step);
 function Probe(props: any) {{
+  {inner}
   return <div class={{(__n++, {expression})}} />;
 }}
 export const App = () => <Probe p={{s()}} q={{123}} />;
@@ -121,8 +122,79 @@ export const App = () => <Probe p={{s()}} q={{123}} />;
 }
 
 fn module(declarations: &str, expression: &str) -> String {
-    format!("{PRELUDE}{declarations}\n{}", tail(expression))
+    format!("{PRELUDE}{declarations}\n{}", tail("", expression))
 }
+
+/// Fact C7's probes (`Slots::derived`): (id, declarations in `Probe`'s body, expression). A
+/// derived accessor at the module's top level is not followed into `Probe` (a function
+/// declaration, hoisted: it may run before the binding is initialized; `C1 local function`).
+const DERIVED: &[(&str, &str, &str)] = &[
+    (
+        "D1 derived accessor",
+        "const d1 = () => s();",
+        r#"`x ${d1() ? "on" : ""}`"#,
+    ),
+    (
+        "D2 derived memo",
+        r#"const dm = () => (m() ? "a" : "b");"#,
+        r#""base " + dm()"#,
+    ),
+    (
+        "D3 derived store",
+        "const ds = () => st.on;",
+        r#"`x ${ds() ? "on" : ""}`"#,
+    ),
+    (
+        "D4 derived store label",
+        "const dl = () => st.label;",
+        r#""c " + dl()"#,
+    ),
+    (
+        "D5 derived first read",
+        "const du = () => u() + (s() ? 1 : 0);",
+        r#""c" + du()"#,
+    ),
+    (
+        "D6 derived through derived",
+        "const d6a = () => s(); const d6 = () => d6a();",
+        r#""c " + (d6() ? "on" : "")"#,
+    ),
+    (
+        "D7 derived conditional body",
+        "const d7 = () => (lv ? s() : 0);",
+        r#""c " + (d7() ? "on" : "")"#,
+    ),
+    (
+        "D8 derived on a branch",
+        "const d8 = () => s();",
+        r#"lv ? (d8() ? "on" : "") : """#,
+    ),
+    (
+        "D9 derived passed to untrack",
+        "const d9 = () => s(); untrack(d9);",
+        r#""c " + (d9() ? "on" : "")"#,
+    ),
+    (
+        "D10 derived negated and joined",
+        "const d10 = () => !u();",
+        r#"["c", d10() ? "zero" : "", st.label].join(" ")"#,
+    ),
+    (
+        "D11 derived mutual recursion guarded",
+        "const d11a = (): any => s() || d11b(); const d11b = (): any => u() > 100 && d11a();",
+        r#""c " + (d11a() ? "on" : "")"#,
+    ),
+    (
+        "D12 derived of a prop",
+        "const dp = () => props.p;",
+        r#""c " + (dp() ? "on" : "")"#,
+    ),
+    (
+        "D13 derived shadowed",
+        "const d13 = () => s(); { const d13 = () => 1; void d13; }",
+        r#""c " + (d13() ? "on" : "")"#,
+    ),
+];
 
 /// The rev5/rev6 probes (`rev5-facts-pr33.md`, `rev6-facts-pr33.md`), in this harness's terms:
 /// (id, declarations, expression).
@@ -692,6 +764,12 @@ fn probes() -> Vec<(String, String)> {
             probes.push((format!("G {leaf} #{index}"), module("", &expression)));
         }
     }
+    for (id, inner, expression) in DERIVED {
+        probes.push((
+            (*id).to_owned(),
+            format!("{PRELUDE}\n{}", tail(inner, expression)),
+        ));
+    }
     // Pairs: every leaf beside a decided one and beside a tracked one.
     for (left, value) in LEAVES {
         for (right, other) in [("closed", "o.label"), ("signal", "s()"), ("const", "NAME")] {
@@ -709,6 +787,8 @@ struct Answer {
     fact: Reruns,
     phase: Option<&'static str>,
     data: Option<Data>,
+    /// A derived accessor's read (`Slots::derived`, fact C7), and the phase that writes it.
+    derived: Option<(Evidence, Option<&'static str>)>,
 }
 
 /// The phase that writes what `evidence` reads: by its binding, and for the store its member.
@@ -739,11 +819,13 @@ fn answer(source: &str, binding: Option<&str>) -> Answer {
         values: &values,
         origins: &origins,
         imports: &imports,
+        program: Some(&module.program),
     };
     struct Find<'s, 'f> {
         inputs: &'s Inputs<'f>,
         evaluation: Evaluation,
         found: Option<Reruns>,
+        slots: Option<Slots>,
     }
     impl<'a> Visit<'a> for Find<'_, '_> {
         fn visit_jsx_attribute(&mut self, attribute: &JSXAttribute<'a>) {
@@ -753,6 +835,7 @@ fn answer(source: &str, binding: Option<&str>) -> Answer {
                 && let Expression::SequenceExpression(sequence) = expression.get_inner_expression()
             {
                 self.found = Some(self.evaluation.of(self.inputs, &sequence.expressions[1]));
+                self.slots = Some(self.evaluation.slots(self.inputs, &sequence.expressions[1]));
             }
             walk::walk_jsx_attribute(self, attribute);
         }
@@ -761,6 +844,7 @@ fn answer(source: &str, binding: Option<&str>) -> Answer {
         inputs: &inputs,
         evaluation: Evaluation::new(),
         found: None,
+        slots: None,
     };
     find.visit_program(&module.program);
     let fact = find.found.expect("the probe's class expression");
@@ -781,7 +865,19 @@ fn answer(source: &str, binding: Option<&str>) -> Answer {
             .unwrap_or_else(|| panic!("no binding {binding}"));
         calls.data(symbol)
     });
-    Answer { fact, phase, data }
+    let derived = find.slots.and_then(|slots| slots.derived).map(|evidence| {
+        let read = self::phase(
+            scoping.symbol_name(evidence.symbol),
+            &source[evidence.span.start as usize..evidence.span.end as usize],
+        );
+        (evidence, read)
+    });
+    Answer {
+        fact,
+        phase,
+        data,
+        derived,
+    }
 }
 
 /// The counts a scenario logged: after the mount, then after each phase.
@@ -836,11 +932,26 @@ fn evaluation_agrees_with_the_runtime() {
     let (mut closed, mut open) = (0usize, 0usize);
     let mut reran_unknown = 0usize;
     let mut unchanging = 0usize;
+    let mut derived_reads = 0usize;
     let mut failures = Vec::new();
     for ((id, source), result) in probes.iter().zip(&results) {
         assert!(!result.crashed(), "{id}: {:?}", result.crash);
         let expected = DATA.iter().find(|(probe, _, _)| probe == id);
-        let Answer { fact, phase, data } = answer(source, expected.map(|(_, binding, _)| *binding));
+        let Answer {
+            fact,
+            phase,
+            data,
+            derived,
+        } = answer(source, expected.map(|(_, binding, _)| *binding));
+        if let Some((evidence, read)) = derived {
+            derived_reads += 1;
+            if read.is_none() {
+                failures.push(format!(
+                    "{id}: the derived read `{}` is no source the chain writes",
+                    evidence_name(source, evidence.span)
+                ));
+            }
+        }
         let line = source
             .lines()
             .find(|line| line.contains("class={"))
@@ -879,6 +990,14 @@ fn evaluation_agrees_with_the_runtime() {
             if !held {
                 failures.push(format!(
                     "{id} ({scenario}): {fact:?} (its source's phase: {phase:?}) but the counts are {counts:?}\n{line}"
+                ));
+            }
+            // A derived accessor's read re-runs the expression when its source is written.
+            if let Some((evidence, read)) = derived
+                && !read.is_some_and(rose)
+            {
+                failures.push(format!(
+                    "{id} ({scenario}): derived read {evidence:?} (its phase: {read:?}) but the counts are {counts:?}\n{line}"
                 ));
             }
             if matches!(data, Some(Data::Closed(_))) && last != 1 {
@@ -924,7 +1043,10 @@ fn evaluation_agrees_with_the_runtime() {
         "evaluation: {} probes, {yes} Yes, {no} No, {unknown} Unknown ({reran_unknown} of them re-ran); closed data: {closed} closed, {open} declined",
         probes.len()
     );
+    eprintln!("evaluation: {derived_reads} derived reads (fact C7)");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Fact C7's probes: D1-D5, D10 and D11a's body (`s()` before `||`) are followed.
+    assert!(derived_reads >= 7, "{derived_reads} derived reads");
     // Not vacuous: both answers are decided on many probes, and both kinds of data.
     assert!(yes >= 60 && no >= 60, "{yes} Yes, {no} No");
     assert!(closed >= 8 && open >= 8, "{closed} closed, {open} declined");

@@ -10,7 +10,7 @@ use oxc_ast::ast::{BindingPattern, Expression, VariableDeclarator};
 use oxc_ast_visit::{Visit, walk};
 use solid_kernel::Document;
 use solid_semantic::calls::{Calls, Data, DataOrigin, Host, Tracked, Undecided as DataUndecided};
-use solid_semantic::evaluation::{Evaluation, Inputs, Reruns, Settled, Undecided};
+use solid_semantic::evaluation::{Evaluation, Inputs, Reruns, Settled, Slots, Undecided};
 use solid_semantic::{Imports, Origins, Values, build_scoping};
 
 #[path = "../../solid_check/tests/support/scaling.rs"]
@@ -20,10 +20,23 @@ mod scaling;
 /// binding named `o*` or `s*`.
 struct Answers {
     reruns: Vec<(String, Reruns)>,
+    slots: Vec<(String, Slots)>,
     data: Vec<(String, Data)>,
 }
 
 impl Answers {
+    /// The kind of the read a derived accessor's call makes in `name`'s initializer
+    /// ([`Slots::derived`], fact C7).
+    fn derived(&self, name: &str) -> Option<Tracked> {
+        self.slots
+            .iter()
+            .find(|(asked, _)| asked == name)
+            .unwrap_or_else(|| panic!("no const {name}"))
+            .1
+            .derived
+            .map(|evidence| evidence.kind)
+    }
+
     fn get(&self, name: &str) -> Reruns {
         self.reruns
             .iter()
@@ -65,12 +78,14 @@ fn answers_at(source: &str, path: &str, host: Host) -> Answers {
         values: &values,
         origins: &origins,
         imports: &imports,
+        program: Some(&module.program),
     };
     let evaluation = Evaluation::new();
     struct Asked<'s, 'f> {
         inputs: &'s Inputs<'f>,
         evaluation: &'s Evaluation,
         reruns: Vec<(String, Reruns)>,
+        slots: Vec<(String, Slots)>,
     }
     impl<'a> Visit<'a> for Asked<'_, '_> {
         fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
@@ -80,6 +95,8 @@ fn answers_at(source: &str, path: &str, host: Host) -> Answers {
             {
                 let answer = self.evaluation.of(self.inputs, init);
                 self.reruns.push((id.name.to_string(), answer));
+                let slots = self.evaluation.slots(self.inputs, init);
+                self.slots.push((id.name.to_string(), slots));
             }
             walk::walk_variable_declarator(self, declarator);
         }
@@ -88,6 +105,7 @@ fn answers_at(source: &str, path: &str, host: Host) -> Answers {
         inputs: &inputs,
         evaluation: &evaluation,
         reruns: Vec::new(),
+        slots: Vec::new(),
     };
     asked.visit_program(&module.program);
     let data = scoping
@@ -100,6 +118,7 @@ fn answers_at(source: &str, path: &str, host: Host) -> Answers {
         .collect();
     Answers {
         reruns: asked.reruns,
+        slots: asked.slots,
         data,
     }
 }
@@ -994,6 +1013,7 @@ export const all = [o.x[read()], store.a.b[read()], [read()].filter(Boolean).fil
         values: &values,
         origins: &origins,
         imports: &imports,
+        program: Some(&module.program),
     };
     // The expressions in source order (outer first), by a visitor that asks as it goes, and the
     // same in the opposite order of questions: collect the answers by span and compare.
@@ -1125,6 +1145,7 @@ fn asking_every_expression_is_linear() {
             values: &values,
             origins: &origins,
             imports: &imports,
+            program: Some(&module.program),
         };
         let evaluation = Evaluation::new();
         struct Every<'s, 'f> {
@@ -1157,7 +1178,28 @@ fn asking_every_expression_is_linear() {
     }
     let prelude = "import { createSignal } from 'solid-js';\nconst [a, setA] = createSignal(0);\nexport const write = () => setA(1);\n";
     type Shape = (&'static str, fn(usize) -> String);
-    let shapes: [Shape; 13] = [
+    let shapes: [Shape; 15] = [
+        // Fact C7: n derived accessors, each calling the one before and called once.
+        ("derived accessor chain", |n| {
+            let mut source = String::from("const f0 = () => a();\n");
+            for index in 1..n {
+                writeln!(
+                    source,
+                    "const f{index} = () => a() + f{}();\nexport const q{index} = f{index}() ? 'x' : '';",
+                    index - 1
+                )
+                .unwrap();
+            }
+            source
+        }),
+        // One accessor called n times, each call in a function of its own.
+        ("derived accessor called often", |n| {
+            let mut source = String::from("const f = () => a() + 1;\n");
+            for index in 0..n {
+                writeln!(source, "export const q{index} = () => f() + f();").unwrap();
+            }
+            source
+        }),
         // PR #68 review, finding 7: each `.filter(Boolean)` walked its whole receiver chain.
         ("chained filters", |n| {
             format!(
@@ -1277,4 +1319,269 @@ fn asking_every_expression_is_linear() {
             |source| sweep(source, true),
         );
     }
+}
+
+/// Fact C7: a call of a derived accessor (a `const` arrow with no parameter, not `async`, whose
+/// body is an expression, used only by calls) reads what its body reads: the body's certain
+/// read fills `Slots::derived`, and the call's summary stays `main`'s unknown leaf.
+#[test]
+fn a_derived_accessors_call_reads_its_body() {
+    let a = answers(&format!(
+        "{PRELUDE}const open = () => read();
+const big = () => memo() > 1;
+const on = () => store.on;
+const typed = (() => read() + 1) as () => number;
+const q1 = open();
+const q2 = big();
+const q3 = on();
+const q4 = `x ${{open()}}`;
+const q5 = !open() && 'shut';
+const q6 = typed();
+const q7 = open() ? 'a' : 'b';
+export const later = () => {{ const q8 = open(); return q8; }};
+"
+    ));
+    assert_eq!(a.derived("q1"), Some(Tracked::Accessor));
+    assert!(matches!(a.get("q1"), Reruns::Unknown(why) if why.kind == Undecided::Call));
+    assert_eq!(a.derived("q2"), Some(Tracked::Memo));
+    assert_eq!(a.derived("q3"), Some(Tracked::Store));
+    assert_eq!(a.derived("q4"), Some(Tracked::Accessor));
+    assert_eq!(a.derived("q5"), Some(Tracked::Accessor));
+    assert_eq!(a.derived("q6"), Some(Tracked::Accessor));
+    assert_eq!(a.derived("q7"), Some(Tracked::Accessor));
+    assert_eq!(a.derived("q8"), Some(Tracked::Accessor));
+}
+
+/// What C7 does not follow: anything but a `const` arrow of that shape, one that escapes or is
+/// rendered, an alias, a call with an argument or a `?.`, a body naming its enclosing
+/// function's `this`, `arguments` or `new.target`, a call that may run before the binding is
+/// initialized, a call on a branch the constants do not decide, and a body whose read is not
+/// certain.
+#[test]
+fn what_a_derived_accessor_is_not() {
+    let a = answers(&format!(
+        "{PRELUDE}let l = () => read();
+const fe = function () {{ return read(); }};
+const p = (x) => read();
+const as = async () => read();
+const block = () => {{ return read(); }};
+export const ex = () => read();
+const passed = () => read();
+untrack(passed);
+const memoed = () => read();
+const m2 = createMemo(memoed);
+const member = () => read();
+member.call(null);
+const Tag = () => read();
+const t = <Tag />;
+const aliased = () => read();
+const alias = aliased;
+const args = () => read();
+const opt = () => read();
+let x = 1;
+const cond = () => (x ? read() : 0);
+const q1 = l();
+const q2 = fe();
+const q3 = p();
+const q4 = as();
+const q5 = block();
+const q6 = ex();
+const q7 = passed();
+const q8 = memoed();
+const q9 = member();
+const q10 = Tag();
+const q11 = alias();
+const q12 = aliased();
+const q13 = args(1);
+const q14 = opt?.();
+const q15 = cond();
+const q16 = x ? opt() : 0;
+const q17 = store?.[opt()];
+"
+    ));
+    for name in [
+        "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11", "q13", "q14", "q15",
+        "q16", "q17",
+    ] {
+        assert_eq!(a.derived(name), None, "{name}");
+    }
+    // A plain alias is no escape: the binding's own calls are still followed.
+    assert_eq!(a.derived("q12"), Some(Tracked::Accessor));
+
+    let a = answers(&format!(
+        "{PRELUDE}export function Holder() {{
+  const me = () => this.on + read();
+  const args = () => arguments[0] + read();
+  const target = () => new.target && read();
+  const q1 = me();
+  const q2 = args();
+  const q3 = target();
+  return 1;
+}}
+"
+    ));
+    for name in ["q1", "q2", "q3"] {
+        assert_eq!(a.derived(name), None, "{name}");
+    }
+}
+
+/// Initialized wherever the call runs: written after the declarator, in its function or a
+/// function written inside it that is not a declaration (hoisted, it may run first).
+#[test]
+fn a_derived_accessor_is_called_where_it_is_initialized() {
+    let a = answers(&format!(
+        "{PRELUDE}const q1 = early();
+const early = () => read();
+function hoisted() {{ const q2 = late(); return q2; }}
+const late = () => read();
+hoisted();
+const inner = () => {{ const q3 = late(); return q3; }};
+export const run = inner;
+export class K {{ m() {{ const q4 = late(); return q4; }} }}
+"
+    ));
+    assert_eq!(a.derived("q1"), None);
+    assert_eq!(a.derived("q2"), None);
+    assert_eq!(a.derived("q3"), Some(Tracked::Accessor));
+    assert_eq!(a.derived("q4"), Some(Tracked::Accessor));
+}
+
+/// One level: a body's certain read is its own, never one made through another accessor's call;
+/// a cycle answers nothing and ends. A shadowing binding is its own accessor.
+#[test]
+fn nested_and_recursive_derived_accessors() {
+    let a = answers(&format!(
+        "{PRELUDE}const leaf = () => read();
+const through = () => leaf();
+const both = () => leaf() + memo();
+const a1 = () => b1();
+const b1 = () => a1();
+const a2 = () => read() + b2();
+const b2 = () => a2();
+const self1 = () => self1();
+const q1 = through();
+const q2 = both();
+const q3 = a1();
+const q4 = a2();
+const q5 = b2();
+const q6 = self1();
+{{
+  const leaf = () => 1;
+  const q7 = leaf();
+}}
+const q8 = leaf();
+"
+    ));
+    assert_eq!(a.derived("q1"), None);
+    assert_eq!(a.derived("q2"), Some(Tracked::Memo));
+    assert_eq!(a.derived("q3"), None);
+    assert_eq!(a.derived("q4"), Some(Tracked::Accessor));
+    assert_eq!(a.derived("q5"), None);
+    assert_eq!(a.derived("q6"), None);
+    assert_eq!(a.derived("q7"), None);
+    assert_eq!(a.derived("q8"), Some(Tracked::Accessor));
+}
+
+/// A derived accessor's body that reads a prop or a `let` written later is no certain read:
+/// a prop is a getter only where the parent passes a wrapped expression (`Undecided::Props`).
+#[test]
+fn a_derived_accessors_unknown_leaves_are_no_evidence() {
+    let a = answers(&format!(
+        "{PRELUDE}export function Row(props) {{
+  const open = () => props.open;
+  const q1 = open();
+  return <i title={{q1}} />;
+}}
+const t = <Row open={{read()}} />;
+let later;
+const reads = () => later;
+const q2 = reads();
+later = read;
+"
+    ));
+    assert_eq!(a.derived("q1"), None);
+    assert_eq!(a.derived("q2"), None);
+}
+
+/// C7's answers do not depend on which part, or which accessor, is asked first: every
+/// expression asked outer first, inner first, and each alone on a fresh fact, around nested
+/// and mutually recursive accessors.
+#[test]
+fn derived_answers_do_not_depend_on_the_order_of_questions() {
+    let source = format!(
+        "{PRELUDE}const leaf = () => read();
+const through = () => leaf() + memo();
+const a1 = () => store.on + b1();
+const b1 = () => a1() + leaf();
+export const all = [through(), b1(), a1() && leaf(), `${{through()}}`];"
+    );
+    let allocator = Allocator::default();
+    let document = Document::new(&source, "test.tsx");
+    let module = solid_syntax::parse(&allocator, &document).unwrap();
+    let scoping = build_scoping(&module);
+    let imports = Imports::find(&module.program);
+    let calls = Calls::find(&module.program, &scoping, &imports, Host::SOLID);
+    let values = Values::find(&module.program, &scoping, &imports, None, false);
+    let origins = Origins::find(&module.program, &scoping, &imports);
+    let inputs = Inputs {
+        scoping: &scoping,
+        calls: &calls,
+        values: &values,
+        origins: &origins,
+        imports: &imports,
+        program: Some(&module.program),
+    };
+    struct Ask<'s, 'f> {
+        inputs: &'s Inputs<'f>,
+        evaluation: Option<&'s Evaluation>,
+        inner_first: bool,
+        answers: Vec<(oxc_span::Span, Slots)>,
+    }
+    impl<'a> Visit<'a> for Ask<'_, '_> {
+        fn visit_expression(&mut self, expression: &Expression<'a>) {
+            use oxc_span::GetSpan as _;
+            if self.inner_first {
+                walk::walk_expression(self, expression);
+            }
+            let answer = match self.evaluation {
+                Some(evaluation) => evaluation.slots(self.inputs, expression),
+                None => Evaluation::new().slots(self.inputs, expression),
+            };
+            self.answers.push((expression.span(), answer));
+            if !self.inner_first {
+                walk::walk_expression(self, expression);
+            }
+        }
+    }
+    let ask = |inner_first: bool, shared: bool| {
+        let evaluation = Evaluation::new();
+        let mut ask = Ask {
+            inputs: &inputs,
+            evaluation: shared.then_some(&evaluation),
+            inner_first,
+            answers: Vec::new(),
+        };
+        ask.visit_program(&module.program);
+        ask.answers.sort_by_key(|(span, _)| (span.start, span.end));
+        ask.answers
+    };
+    let outer = ask(false, true);
+    assert_eq!(outer, ask(true, true));
+    assert_eq!(outer, ask(false, false));
+    let text = |span: oxc_span::Span| &source[span.start as usize..span.end as usize];
+    let derived = |wanted: &str| {
+        outer
+            .iter()
+            .find(|(span, _)| text(*span) == wanted)
+            .unwrap_or_else(|| panic!("{wanted}"))
+            .1
+            .derived
+            .map(|evidence| evidence.kind)
+    };
+    // `through`'s body: `leaf()` is an unknown leaf of it, `memo()` its certain read.
+    assert_eq!(derived("through()"), Some(Tracked::Memo));
+    assert_eq!(derived("a1()"), Some(Tracked::Store));
+    assert_eq!(derived("b1()"), None);
+    assert_eq!(derived("a1() && leaf()"), Some(Tracked::Store));
+    assert_eq!(derived("`${through()}`"), Some(Tracked::Memo));
 }

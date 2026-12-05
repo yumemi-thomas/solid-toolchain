@@ -35,6 +35,7 @@ fn with_fact<T>(source: &str, ask: impl FnOnce(&PropConstancy, FnId) -> T) -> T 
         values: &values,
         origins: &origins,
         imports: &imports,
+        program: Some(&module.program),
     };
     let evaluation = Evaluation::new();
     let analyzed = analyze(&module, Needs::JSX, &AnalysisOptions::default());

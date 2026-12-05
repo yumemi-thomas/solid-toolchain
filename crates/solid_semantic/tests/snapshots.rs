@@ -57,6 +57,7 @@ impl Sources for Eager {
             values: &self.values,
             origins: &self.origins,
             imports: &self.imports,
+            program: None,
         };
         self.evaluation.slots(&inputs, expression)
     }

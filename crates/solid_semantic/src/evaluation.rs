@@ -126,6 +126,38 @@
 //! [`Undecided::Conditional`]): a reader whose policy depends on what a leaf is asks the slots,
 //! or each leaf, never the summary's witness of a compound expression.
 //!
+//! # Derived accessors (fact C7)
+//!
+//! A call `f()` (no argument, no `?.`) of a **derived accessor** evaluates the accessor's body
+//! again, there, and nothing else: its reads are the body's. A derived accessor is a binding
+//! that is:
+//!
+//! - a `const` (never reassigned: no alias can write it either) whose initializer, through
+//!   parentheses and TypeScript's wrappers, is an arrow with no parameter, not `async`, whose
+//!   body is an expression ([`derived_body`], shared with [`crate::snapshots`]' derived
+//!   functions) naming no `this`, `arguments`, `new.target` or `super` (an arrow reads its
+//!   enclosing function's);
+//! - the call graph's function for it ([`Calls::bound`], not an alias), used only by calls: it
+//!   does not escape ([`Calls::escapes`]: not exported, passed to any function, `untrack` and
+//!   `createMemo` included, read as a member, used as a value) and is not rendered as a tag
+//!   ([`Rendered::No`]), in a module that is not opaque;
+//! - called after its declarator, in the function that declares it or in functions written
+//!   inside it, none of them a function declaration (hoisted: it may run first), so the binding
+//!   is initialized whenever the call runs (a call that may still run first, a `case` read from
+//!   a later one, only throws: the temporal dead zone reads nothing).
+//!
+//! The call's answer in the summary slots stays `main`'s (an unknown leaf, [`Undecided::Call`]);
+//! the body's certain read fills [`Slots::derived`] for the call, and through it for every part
+//! that evaluates the call whenever it is evaluated (not on a branch the constants do not
+//! decide, nor after a `?.`). One level only: a body's certain read is its own, never one made
+//! through another accessor's call (that call is an unknown leaf of the body), so a cycle of
+//! accessors (`a = () => b()`, `b = () => a()`) answers nothing, and no answer depends on which
+//! accessor was asked first. The accessors are found on the first call of a candidate (one walk
+//! of the program, each body answered once, the parts holding a candidate's call kept only once
+//! the table is built: [`Part::cut`]); a module none of whose evaluated calls is a candidate
+//! never pays for it. Readers: `solid/components-return-once` and
+//! `solid/prefer-structured-class`.
+//!
 //! # Cost
 //!
 //! Each expression node is visited once per position (passed through or converted) and its
@@ -138,16 +170,18 @@
 //! asks [`Values`] about its left operand or test only (kept by node there). The walk stops at
 //! function boundaries. Asking about every expression of a module is linear in the module.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
+use oxc_ast::AstKind;
 use oxc_ast::ast::*;
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::node::NodeId;
 use oxc_syntax::symbol::SymbolId;
 use rustc_hash::FxHashMap;
 
-use crate::calls::{Calls, Changes, Data, Held, Range, SolidPrimitive, Tracked};
+use crate::calls::{Calls, Changes, Data, FnId, Held, Range, Rendered, SolidPrimitive, Tracked};
 use crate::imports::{ImportKind, Imports};
 use crate::origins::Origins;
 use crate::values::{Value, Values};
@@ -290,6 +324,14 @@ pub struct Slots {
     /// is asked only by a reader about to report, so a module no rule questions this way never
     /// pays for it). `None`: some leaf may change.
     pub never: Option<Unchanging>,
+    /// The first proven tracked read of a source that changes made by a derived accessor's
+    /// call, evaluated whenever the part is (fact C7; see the module documentation, "Derived
+    /// accessors"): the [`Slots::certain`] read of the accessor's body, which the call evaluates
+    /// whenever it runs. Kept apart from the other slots, which stay `main`'s (the call is an
+    /// unknown leaf there, [`Undecided::Call`]): a reader whose policy admits a derived
+    /// accessor's read asks this slot as well (`certain.or(derived)`). Not filled on a branch
+    /// the constants do not decide, nor after a `?.`.
+    pub derived: Option<Evidence>,
     /// The first of the conditional reads (as [`Undecided::Conditional`]) and the unknown
     /// leaves, in evaluation order: the summary's [`Why`] ([`Slots::reruns`]).
     first: Option<Why>,
@@ -357,6 +399,7 @@ impl Slots {
             unknown: None,
             settled: Settled::Invariant,
             never: matches!(answer, Reruns::No(Settled::Invariant)).then(Unchanging::default),
+            derived: None,
             first: None,
         };
         match answer {
@@ -383,6 +426,9 @@ impl Slots {
 
     /// The part evaluated only on a branch not decided: its certain reads are conditional.
     fn conditional(mut self) -> Slots {
+        // A derived accessor's read that may never run is no evidence (and is not moved into
+        // [`Slots::conditional`], which stays `main`'s).
+        self.derived = None;
         if let Some(evidence) = self.certain.take() {
             // The summary's witness: the first certain read, as a conditional one.
             self.first = Some(Why {
@@ -407,6 +453,10 @@ pub struct Inputs<'f> {
     pub values: &'f Values,
     pub origins: &'f Origins,
     pub imports: &'f Imports,
+    /// The module's program, for the derived accessors' bodies (fact C7, read once, on the
+    /// first call of a candidate). `None`: no call is followed ([`Slots::derived`] stays
+    /// empty). An [`Evaluation`] is asked with the program always, or never.
+    pub program: Option<&'f Program<'f>>,
 }
 
 /// One part's answer, on the walk's stack and kept by node.
@@ -420,6 +470,9 @@ struct Part {
     /// A fresh array: an array literal, or `.filter(Boolean)` of one (what `.join` prints with
     /// the built-in conversion only).
     array: bool,
+    /// Computed while the derived accessors' table was built, with a derived accessor's call
+    /// in it not followed: its [`Slots::derived`] is not the part's own, so it is not kept.
+    cut: bool,
 }
 
 impl Part {
@@ -428,6 +481,7 @@ impl Part {
             slots: Slots::leaf(answer),
             short: false,
             array: false,
+            cut: false,
         }
     }
 }
@@ -439,7 +493,30 @@ type Key = (NodeId, bool);
 #[derive(Debug, Default)]
 pub struct Evaluation {
     answers: RefCell<FxHashMap<Key, Part>>,
+    /// The derived accessors (fact C7), built on the first call of a candidate.
+    derived: OnceCell<Accessors>,
 }
+
+/// The module's derived accessors (fact C7), by the binding: each one's body's certain read.
+#[derive(Debug, Default)]
+struct Accessors {
+    by_symbol: FxHashMap<SymbolId, Accessor>,
+}
+
+/// A derived accessor (see the module documentation, "Derived accessors").
+#[derive(Clone, Copy, Debug)]
+struct Accessor {
+    /// Its declarator: a call before its end is no call of the initialized binding.
+    declared: Span,
+    /// The function whose code declares it.
+    scope: FnId,
+    /// Its body's [`Slots::certain`] read.
+    certain: Option<Evidence>,
+}
+
+/// How many functions a call of a derived accessor may sit in, inside the function that
+/// declares it, before the walk stops looking ([`Walk::initialized`]: not followed).
+const ENCLOSING: usize = 32;
 
 /// What a node adds to its parts' answers when they are combined.
 #[derive(Clone, Copy)]
@@ -482,6 +559,10 @@ enum Step<'e, 'a> {
         own: Option<Reruns>,
         /// `own` is a read that never changes, once what is left is proven ([`Slots::never`]).
         never: Option<Unchanging>,
+        /// `own` is a derived accessor's call: its body's certain read ([`Slots::derived`]).
+        derived: Option<Evidence>,
+        /// `own` is a derived accessor's call not followed (the table is being built).
+        cut: bool,
         finish: Finish,
     },
 }
@@ -505,6 +586,7 @@ fn combine(parts: impl IntoIterator<Item = Slots>, calls: &Calls) -> Slots {
             .never
             .zip(part.never)
             .and_then(|(left, right)| left.join(right, calls));
+        combined.derived = combined.derived.or(part.derived);
     }
     combined
 }
@@ -819,14 +901,20 @@ impl Evaluation {
         let mut walk = Walk {
             inputs,
             answers: &mut self.answers.borrow_mut(),
+            derived: &self.derived,
+            building: false,
         };
-        walk.run(expression)
+        walk.run(expression, false)
     }
 }
 
 struct Walk<'w, 'f> {
     inputs: &'w Inputs<'f>,
     answers: &'w mut FxHashMap<Key, Part>,
+    derived: &'w OnceCell<Accessors>,
+    /// The derived accessors' table is being built: a candidate's call is not followed, and a
+    /// part holding one is not kept ([`Part::cut`]).
+    building: bool,
 }
 
 impl Walk<'_, '_> {
@@ -859,8 +947,8 @@ impl Walk<'_, '_> {
         }
     }
 
-    fn run<'e, 'a>(&mut self, root: &'e Expression<'a>) -> Slots {
-        let mut work: Vec<Step<'e, 'a>> = vec![Step::Enter(root, false)];
+    fn run<'e, 'a>(&mut self, root: &'e Expression<'a>, converted: bool) -> Slots {
+        let mut work: Vec<Step<'e, 'a>> = vec![Step::Enter(root, converted)];
         let mut done: Vec<Part> = Vec::new();
         while let Some(step) = work.pop() {
             match step {
@@ -880,6 +968,8 @@ impl Walk<'_, '_> {
                     conditional: from,
                     mut own,
                     never,
+                    derived,
+                    cut,
                     finish,
                 } => {
                     let at = done.len() - children;
@@ -925,17 +1015,22 @@ impl Walk<'_, '_> {
                     let own = own.map(|own| {
                         let mut slots = Slots::leaf(own);
                         slots.never = slots.never.or(never);
+                        slots.derived = derived;
                         slots
                     });
+                    let cut = cut || parts.iter().any(|part| part.cut);
                     let part = Part {
                         slots: combine(answers.chain(own), self.inputs.calls),
                         short,
                         array,
+                        cut,
                     };
                     done.truncate(at);
-                    self.answers.insert(outer, part);
-                    if let Some(inner) = inner {
-                        self.answers.insert(inner, part);
+                    if !cut {
+                        self.answers.insert(outer, part);
+                        if let Some(inner) = inner {
+                            self.answers.insert(inner, part);
+                        }
                     }
                     done.push(part);
                 }
@@ -965,6 +1060,7 @@ impl Walk<'_, '_> {
         let mut conditional_from = usize::MAX;
         let mut finish = Finish::Plain;
         let mut never = None;
+        let (mut derived, mut cut) = (None, false);
         let own: Option<Reruns> = match stripped {
             Expression::StringLiteral(_)
             | Expression::NumericLiteral(_)
@@ -1244,6 +1340,19 @@ impl Walk<'_, '_> {
                 ) {
                     never = self.never_read(call, converted);
                 }
+                if matches!(
+                    own,
+                    Some(Reruns::Unknown(Why {
+                        kind: Undecided::Call,
+                        ..
+                    }))
+                ) {
+                    match self.derived_call(call) {
+                        Followed::Not => {}
+                        Followed::Cut => cut = true,
+                        Followed::Read(read) => derived = read,
+                    }
+                }
                 own
             }
             Expression::AssignmentExpression(assignment) => {
@@ -1286,6 +1395,8 @@ impl Walk<'_, '_> {
             conditional: conditional_from,
             own,
             never,
+            derived,
+            cut,
             finish,
         });
         for (child, converted) in children.into_iter().rev() {
@@ -1318,6 +1429,97 @@ impl Walk<'_, '_> {
             _ if calls.may_be_inert(symbol) => Some(Unchanging::read(symbol)),
             _ => None,
         }
+    }
+
+    /// Whether `call` (an unknown leaf, [`Undecided::Call`]) is a call of a derived accessor
+    /// the walk follows ([`Slots::derived`]): `f()`, no argument, no `?.`, of a candidate
+    /// ([`Walk::candidate`]) the table proves (its declarator's shape, its body's names), made
+    /// where the binding is initialized ([`Walk::initialized`]). The table is built on the first
+    /// candidate's call (one walk of the program, each body's answer once); while it is built,
+    /// a candidate's call is not followed ([`Followed::Cut`]).
+    fn derived_call(&mut self, call: &CallExpression<'_>) -> Followed {
+        if call.optional || !call.arguments.is_empty() {
+            return Followed::Not;
+        }
+        let Expression::Identifier(callee) = strip(&call.callee) else {
+            return Followed::Not;
+        };
+        let Some(symbol) = self.symbol(callee) else {
+            return Followed::Not;
+        };
+        if self.inputs.program.is_none() || !self.candidate(symbol) {
+            return Followed::Not;
+        }
+        if self.building {
+            return Followed::Cut;
+        }
+        let cell = self.derived;
+        let accessors = cell.get_or_init(|| self.accessors());
+        match accessors.by_symbol.get(&symbol) {
+            Some(accessor) if self.initialized(call.span, accessor) => {
+                Followed::Read(accessor.certain)
+            }
+            _ => Followed::Not,
+        }
+    }
+
+    /// Whether `symbol` may be a derived accessor, by the call graph alone (constant time): a
+    /// `const` holding a function written as its initializer (not an alias), used only by
+    /// calls (it does not escape: not exported, passed, read as a member, used as a value or a
+    /// tag), in a module that is not opaque.
+    fn candidate(&self, symbol: SymbolId) -> bool {
+        let calls = self.inputs.calls;
+        self.inputs.scoping.symbol_flags(symbol).is_const_variable()
+            && calls.canonical(symbol) == symbol
+            && calls
+                .bound(symbol)
+                .is_some_and(|id| !calls.escapes(id) && calls.rendered(id) == Rendered::No)
+    }
+
+    /// Whether the binding is initialized wherever `call` runs: the call is written after the
+    /// accessor's declarator, in the function that declares it or in functions written inside
+    /// it, none of them a function declaration (hoisted: it may run before the declarator), at
+    /// most [`ENCLOSING`] deep. A call that may still run before (a `case` read from a later
+    /// one) only throws (the binding's temporal dead zone), reading nothing.
+    fn initialized(&self, call: Span, accessor: &Accessor) -> bool {
+        if call.start < accessor.declared.end {
+            return false;
+        }
+        let calls = self.inputs.calls;
+        let mut function = calls.enclosing(call.start);
+        for _ in 0..ENCLOSING {
+            solid_kernel::work::tick();
+            if function == accessor.scope {
+                return true;
+            }
+            let info = calls.get(function);
+            match info.parent {
+                Some(parent) if !info.hoisted => function = parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// The module's derived accessors: one walk of the program (under the depth gate the call
+    /// graph's own walk passed: a candidate exists only in a module it read), each body
+    /// answered once, its candidates' calls not followed (one level: a body's certain read is
+    /// its own, never a read through another accessor).
+    fn accessors(&mut self) -> Accessors {
+        let Some(program) = self.inputs.program else {
+            return Accessors::default();
+        };
+        let mut finder = Finder {
+            walk: Walk {
+                inputs: self.inputs,
+                answers: &mut *self.answers,
+                derived: self.derived,
+                building: true,
+            },
+            found: Accessors::default(),
+        };
+        finder.visit_program(program);
+        finder.found
     }
 
     /// Answers a leaf (and keeps the answer for its node).
@@ -1707,6 +1909,117 @@ impl Walk<'_, '_> {
     fn boolean_filter(&self, call: &CallExpression<'_>) -> bool {
         matches!(call.arguments.as_slice(), [Argument::Identifier(boolean)]
             if boolean.name == "Boolean" && self.global(boolean))
+    }
+}
+
+/// How a call is followed into a derived accessor's body ([`Walk::derived_call`]).
+enum Followed {
+    /// Not a derived accessor's call (or not one made where its binding is initialized).
+    Not,
+    /// A candidate's call while the table is built: not followed, and the part not kept.
+    Cut,
+    /// The accessor's body's certain read.
+    Read(Option<Evidence>),
+}
+
+/// The body of a derived function: an arrow with no parameter, not `async`, whose body is an
+/// expression (`() => s() > 1`). Each call evaluates that expression again, and nothing else.
+/// Shared by the evaluation fact's derived accessors and [`crate::snapshots`]'s derived
+/// functions.
+pub fn derived_body<'b, 'a>(init: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
+    let Expression::ArrowFunctionExpression(arrow) = init else {
+        return None;
+    };
+    if arrow.r#async || !arrow.params.items.is_empty() || arrow.params.rest.is_some() {
+        return None;
+    }
+    arrow.get_expression()
+}
+
+/// The walk of the program that builds the derived accessors' table ([`Walk::accessors`]).
+struct Finder<'w, 'f> {
+    walk: Walk<'w, 'f>,
+    found: Accessors,
+}
+
+impl<'a> Visit<'a> for Finder<'_, '_> {
+    fn enter_node(&mut self, _: AstKind<'a>) {
+        solid_kernel::work::tick();
+    }
+
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        if declaration.kind == VariableDeclarationKind::Const {
+            for declarator in &declaration.declarations {
+                self.declarator(declarator);
+            }
+        }
+        walk::walk_variable_declaration(self, declaration);
+    }
+}
+
+impl Finder<'_, '_> {
+    /// `const f = () => expression`: a derived accessor when the call graph proves the binding
+    /// a candidate, the arrow is the function it holds, and the body names no `this`,
+    /// `arguments`, `new.target` or `super` (an arrow reads its enclosing function's).
+    fn declarator(&mut self, declarator: &VariableDeclarator<'_>) {
+        let BindingPattern::BindingIdentifier(local) = &declarator.id else {
+            return;
+        };
+        let (Some(symbol), Some(init)) = (local.symbol_id.get(), &declarator.init) else {
+            return;
+        };
+        let Expression::ArrowFunctionExpression(arrow) = strip(init) else {
+            return;
+        };
+        let Some(body) = derived_body(strip(init)) else {
+            return;
+        };
+        let calls = self.walk.inputs.calls;
+        if !self.walk.candidate(symbol)
+            || calls.bound(symbol) != calls.function(arrow.node_id())
+            || !Lexical::plain(body)
+        {
+            return;
+        }
+        let slots = self.walk.run(body, false);
+        self.found.by_symbol.insert(
+            symbol,
+            Accessor {
+                declared: declarator.span,
+                scope: calls.enclosing(declarator.span.start),
+                certain: slots.certain,
+            },
+        );
+    }
+}
+
+/// Whether an arrow's body names its enclosing function's `this`, `arguments`, `new.target`
+/// or `super` (anywhere in it, a function inside it included: the walk is syntactic).
+#[derive(Default)]
+struct Lexical {
+    found: bool,
+}
+
+impl Lexical {
+    fn plain(body: &Expression<'_>) -> bool {
+        let mut lexical = Lexical::default();
+        lexical.visit_expression(body);
+        !lexical.found
+    }
+}
+
+impl<'a> Visit<'a> for Lexical {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        solid_kernel::work::tick();
+        match kind {
+            AstKind::ThisExpression(_) | AstKind::Super(_) | AstKind::NewTarget(_) => {
+                self.found = true;
+            }
+            AstKind::IdentifierReference(identifier) if identifier.name == "arguments" => {
+                self.found = true;
+            }
+            _ => {}
+        }
     }
 }
 

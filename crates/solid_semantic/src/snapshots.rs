@@ -262,7 +262,7 @@ pub use self::stores::{Stores, Unwritten};
 use crate::calls::{
     Calls, Changes, FnId, Role, Scheduled, SiteKind, SolidPrimitive, Tracked, Unrun, UseKind, When,
 };
-use crate::evaluation::{Reruns, Slots, Unchanging, Undecided};
+use crate::evaluation::{Reruns, Slots, Unchanging, Undecided, derived_body};
 use crate::imports::Imports;
 use crate::origins::{Accessor, Holds, Origins};
 
@@ -1175,18 +1175,6 @@ struct Walk<'s> {
     /// leaf the call graph answered: [`Snapshot::never`] is asked only then, so a snapshot of
     /// props alone never builds the call graph for it: #207).
     accessor_read: Cell<bool>,
-}
-
-/// The body of a derived function (see the module documentation): an arrow with no parameter,
-/// not `async`, whose body is an expression.
-fn derived_body<'b, 'a>(init: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
-    let Expression::ArrowFunctionExpression(arrow) = init else {
-        return None;
-    };
-    if arrow.r#async || !arrow.params.items.is_empty() || arrow.params.rest.is_some() {
-        return None;
-    }
-    arrow.get_expression()
 }
 
 /// A function called in place (`(() => { … })()`, `(function () { … })()`, a `.tsrx` code

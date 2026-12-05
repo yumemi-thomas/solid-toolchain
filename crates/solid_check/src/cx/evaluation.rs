@@ -46,6 +46,7 @@ impl CheckCx<'_, '_> {
             values: self.values(),
             origins: self.origins(),
             imports: self.imports(),
+            program: Some(&self.module.program),
         };
         self.evaluation().slots(&inputs, expression)
     }
