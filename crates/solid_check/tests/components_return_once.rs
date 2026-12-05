@@ -2058,10 +2058,11 @@ fn a_derived_accessor_reads_what_its_body_reads() {
 }
 
 /// The ternary form, with its fix: `<Show when={open()}>` calls the accessor in JSX, where its
-/// body's read is tracked again.
+/// body's read is tracked again (the write is exported, so the fix gate's first render runs
+/// none: `signal_writes` `c7-*` holds the update to Solid 2.0.4).
 #[test]
 fn a_derived_accessor_in_a_final_conditional() {
-    let source = "import { createSignal } from 'solid-js';\nexport function App() {\n  const [b, setB] = createSignal(0);\n  setTimeout(() => setB(1));\n  const open = () => b() > 0;\n  return open() ? <i>yes</i> : <b>no</b>;\n}";
+    let source = "import { createSignal } from 'solid-js';\nconst [b, setB] = createSignal(0);\nexport const flip = () => setB(1);\nexport function App() {\n  const open = () => b() > 0;\n  return open() ? <i>yes</i> : <b>no</b>;\n}";
     let diagnostics = check(RULE, source);
     assert_eq!(
         spans(source, &diagnostics),
@@ -2069,6 +2070,6 @@ fn a_derived_accessor_in_a_final_conditional() {
     );
     assert_eq!(
         fixed_by(RULE, source, &diagnostics[0], 0),
-        "import { createSignal, Show } from 'solid-js';\nexport function App() {\n  const [b, setB] = createSignal(0);\n  setTimeout(() => setB(1));\n  const open = () => b() > 0;\n  return <Show when={open()} fallback={<b>no</b>}><i>yes</i></Show>;\n}"
+        "import { createSignal, Show } from 'solid-js';\nconst [b, setB] = createSignal(0);\nexport const flip = () => setB(1);\nexport function App() {\n  const open = () => b() > 0;\n  return <Show when={open()} fallback={<b>no</b>}><i>yes</i></Show>;\n}"
     );
 }
