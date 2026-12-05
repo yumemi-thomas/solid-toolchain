@@ -39,6 +39,19 @@
 //! component the module does not render alone (`CheckCx::renders_alone`); a signal's read
 //! there is not.
 //!
+//! A test that decides the same way on every run (narrowed: a plain signal proven never to
+//! change, `Calls::never`; or one whose truthiness never flips) runs the branch it takes as plain
+//! code, so its returns are reported only for a choice that may change returned there: directly
+//! (`return b() ? x : y`, `main`'s answer, review of #166 round 4), or (research C6, #189) in
+//! the branch the test is proven always to take ([`Evidence::taken`]), as the branch's own
+//! return (nothing before it but declarations and expression statements): a binding holding a
+//! snapshot of a choice, JSX branches included (`const r = b() ? <i /> : <b />; if (!a()) return
+//! r;`: `Captures::snapshot`, `Snapshot::rendered`), a call of a derived function whose body is
+//! one (`return pick()`: `Captures::derived`), or a sequence ending in one; the choice's test
+//! decides ([`Evidence::decides`]) and a conditional's branches are not the same expression
+//! ([`Evidence::stale_choice`]). Only that return is reported (the other branch never runs),
+//! with no fix: moved into JSX, the narrowed test leaves the choice the one made once.
+//!
 //! The lifetime premise: every report assumes the component may still be mounted when the
 //! source changes (Solid's contract: a component lives while its sources change). One its
 //! parent unmounts first (a `<Show>` closed before the write) is reported too: whether a caller
@@ -73,13 +86,13 @@ use std::rc::Rc;
 use oxc_ast::ast::*;
 use oxc_ast::match_member_expression;
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::GetSpan;
+use oxc_span::{ContentEq, GetSpan};
 use oxc_syntax::scope::ScopeId;
 use oxc_syntax::symbol::SymbolId;
 use rustc_hash::FxHashMap;
 use solid_kernel::{Edit, Span, Suggestion};
 use solid_semantic::calls::{Changes, SolidPrimitive, Tracked};
-use solid_semantic::snapshots::Captures;
+use solid_semantic::snapshots::{Captures, Snapshot};
 
 use super::narrowing::{Props, narrowed_in, union_free_props};
 use crate::built_ins::BuiltIns;
@@ -169,6 +182,8 @@ impl<'a> Scan<'_, '_, 'a> {
         let mut returns = Returns {
             found: Vec::new(),
             conditions: Vec::new(),
+            chosen: 0,
+            unfixable: Vec::new(),
             evidence: &evidence,
         };
         for statement in live {
@@ -185,7 +200,7 @@ impl<'a> Scan<'_, '_, 'a> {
                 continue;
             }
             if last.is_none_or(|last| last.span != span) {
-                let suggestions = if early == 1 {
+                let suggestions = if early == 1 && !returns.unfixable.contains(&span) {
                     self.props(component);
                     self.guard(statements, last, span, scope, &evidence)
                 } else {
@@ -1138,16 +1153,18 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
 
     /// `symbol` is a snapshot of the component whose source is proven to change.
     fn snapshot(&self, symbol: SymbolId) -> bool {
-        let cx = self.cx;
-        let captures = self.captures();
-        let Some(snapshot) = captures.snapshot(symbol) else {
+        let Some(snapshot) = self.captures().snapshot(symbol) else {
             return false;
         };
         // A rendered choice (`Snapshot::rendered`) is an alias here ([`Evidence::aliases`]),
         // as before research C6 made it a snapshot.
-        if snapshot.rendered {
-            return false;
-        }
+        !snapshot.rendered && self.proven(snapshot)
+    }
+
+    /// `snapshot`, one of the component's, holds a value whose source is proven to change.
+    fn proven(&self, snapshot: &Snapshot) -> bool {
+        let cx = self.cx;
+        let captures = self.captures();
         // A snapshot only a signal that never changes made one (`Snapshot::folded`) is no
         // evidence here: a test asks its truthiness, which nothing proves moves.
         if !snapshot.candidates.is_empty() || snapshot.folded {
@@ -1167,6 +1184,111 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
         // Made of props reads only: the props premise (and not constant at every site).
         snapshot.props.is_none()
             || (self.premise() && !cx.snapshot_constant(self.component, captures, snapshot))
+    }
+
+    /// The truthiness `test`, an `if`'s that decides the same way on every run, always has:
+    /// the literal a plain signal proven never to change holds, read directly or through `!`
+    /// (`evaluation::held`, the grant of `Calls::never`: a write it proves never runs is no
+    /// value the signal takes); or else settled by what every value of the sources it reads
+    /// shares ([`settled_at`] with `Calls::range`, as [`Evidence::flips_never`] asks). `None`
+    /// when neither is proven: which branch runs is then not known.
+    fn taken(&self, test: &Expression<'_>) -> Option<bool> {
+        let cx = self.cx;
+        solid_semantic::evaluation::held(&cx.facts.scoping, || cx.calls(), test)
+            .map(|held| held.truthy)
+            .or_else(|| settled_at(cx, test, SETTLED_DEPTH, Some(self.truthiness()), true))
+    }
+
+    /// Research C6 (#189): whether `argument`, a return's value evaluated at `at` (the
+    /// return's start), through parentheses and TypeScript's wrappers, is a choice made once
+    /// that may change:
+    ///
+    /// - a binding holding a snapshot of a choice (`const r = b() ? <i /> : <b />`, JSX
+    ///   branches included: `Snapshot::rendered`), declared in the component's run before `at`;
+    /// - a call with no argument of a derived function declared before `at` whose body is a
+    ///   choice (`Captures::derived`: `const pick = () => b() ? x : y`, `pick()`);
+    /// - a sequence whose last expression is a choice (`(foo(), b() ? x : y)`).
+    ///
+    /// The snapshot's source proven to change ([`Evidence::proven`]), and the choice's test
+    /// deciding differently once the component ran ([`Evidence::decides`]: a conditional's
+    /// test or the left operand of `&&` or `||`; not `??`, which chooses by nullishness), with
+    /// a conditional's branches not the same expression ([`ContentEq`]: either renders the
+    /// same).
+    fn stale_choice(&self, argument: &Expression<'_>, at: u32) -> bool {
+        let cx = self.cx;
+        let symbol = |identifier: &IdentifierReference<'_>| {
+            identifier
+                .reference_id
+                .get()
+                .and_then(|reference| cx.facts.scoping.get_reference(reference).symbol_id())
+        };
+        // The initializer of one of the component's `const`s, declared before `at`.
+        let init = |symbol: SymbolId| {
+            self.consts()
+                .iter()
+                .find(|&&(declared, _)| declared == symbol)
+                .map(|&(_, init)| super::unwrap_ts(init.without_parentheses()))
+                .filter(|init| init.span().end <= at)
+        };
+        let choice = match super::unwrap_ts(argument.without_parentheses()) {
+            Expression::SequenceExpression(sequence) => match sequence.expressions.last() {
+                Some(last) => super::unwrap_ts(last.without_parentheses()),
+                None => return false,
+            },
+            Expression::Identifier(identifier) => {
+                let Some(symbol) = symbol(identifier) else {
+                    return false;
+                };
+                let Some(snapshot) = self.captures().snapshot(symbol) else {
+                    return false;
+                };
+                if snapshot.member.is_some() || !self.proven(snapshot) {
+                    return false;
+                }
+                let Some(init) = init(symbol) else {
+                    return false;
+                };
+                init
+            }
+            Expression::CallExpression(call) if call.arguments.is_empty() && !call.optional => {
+                let Expression::Identifier(callee) =
+                    super::unwrap_ts(call.callee.without_parentheses())
+                else {
+                    return false;
+                };
+                let Some(symbol) = symbol(callee) else {
+                    return false;
+                };
+                let Some(snapshot) = self.captures().derived(symbol) else {
+                    return false;
+                };
+                if !self.proven(snapshot) {
+                    return false;
+                }
+                let Some(Expression::ArrowFunctionExpression(arrow)) = init(symbol) else {
+                    return false;
+                };
+                let Some(body) = arrow.get_expression() else {
+                    return false;
+                };
+                super::unwrap_ts(body.without_parentheses())
+            }
+            _ => return false,
+        };
+        match choice {
+            Expression::ConditionalExpression(conditional) => {
+                self.decides(&conditional.test)
+                    && !super::unwrap_ts(conditional.consequent.without_parentheses()).content_eq(
+                        super::unwrap_ts(conditional.alternate.without_parentheses()),
+                    )
+            }
+            // `??` chooses by nullishness, which a truthiness that flips does not move
+            // (`b() ?? <i />`, `b` a boolean: always `b()`): not followed.
+            Expression::LogicalExpression(logical) => {
+                logical.operator != LogicalOperator::Coalesce && self.decides(&logical.left)
+            }
+            _ => false,
+        }
     }
 
     /// `symbol` is bound by an object pattern of a prop, at a key not constant at every render
@@ -1511,6 +1633,12 @@ struct Returns<'n, 's, 'c, 'a, 'f> {
     /// For each enclosing statement that decides whether the return runs: whether what decides
     /// it is proven able to change.
     conditions: Vec<bool>,
+    /// How many enclosing branches are reported only for the stale choice they return
+    /// ([`Returns::stale_choice`]): a return there has no fix.
+    chosen: usize,
+    /// The returns found under such a branch: the guard's fix would move only the narrowed
+    /// test into JSX, where the choice returned stays the one made once (#149 B3).
+    unfixable: Vec<Span>,
     evidence: &'n Evidence<'s, 'c, 'a, 'f>,
 }
 
@@ -1549,6 +1677,52 @@ impl Returns<'_, '_, '_, '_, '_> {
         choices.found
     }
 
+    /// Research C6 (#189): which branch of `statement`, whose test decides the same way on
+    /// every run (narrowed, or never flipping), returns a choice made once that may change.
+    /// Asked only where [`Returns::changing_choice`] found none, of the branch the test always
+    /// takes: its truthiness is settled by every value its sources can take
+    /// ([`Evidence::taken`]); the other branch never runs, and nothing in it is reported. The
+    /// return is the branch itself, or the first statement of its block that is not a
+    /// declaration or an expression statement (nothing before it can skip it); its value is,
+    /// through parentheses and TypeScript's wrappers, a binding holding a snapshot of a choice,
+    /// a call of a derived function whose body is one, or a sequence ending in a choice
+    /// ([`Evidence::stale_choice`]). `Some(true)`: the consequent; `Some(false)`: the
+    /// alternate.
+    fn stale_choice(&self, statement: &IfStatement<'_>) -> Option<bool> {
+        let truthy = self.evidence.taken(&statement.test)?;
+        let branch = if truthy {
+            &statement.consequent
+        } else {
+            statement.alternate.as_ref()?
+        };
+        let returned = match branch {
+            Statement::ReturnStatement(returned) => returned,
+            Statement::BlockStatement(block) => {
+                let mut first = None;
+                for statement in &block.body {
+                    solid_kernel::work::tick();
+                    match statement {
+                        Statement::VariableDeclaration(_)
+                        | Statement::ExpressionStatement(_)
+                        | Statement::FunctionDeclaration(_)
+                        | Statement::EmptyStatement(_) => {}
+                        Statement::ReturnStatement(returned) => {
+                            first = Some(returned);
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+                first?
+            }
+            _ => return None,
+        };
+        let argument = returned.argument.as_ref()?;
+        self.evidence
+            .stale_choice(argument, returned.span.start)
+            .then_some(truthy)
+    }
+
     fn condition(&mut self, changes: bool, walk: impl FnOnce(&mut Self)) {
         self.conditions.push(changes);
         walk(self);
@@ -1564,6 +1738,9 @@ impl<'a> Visit<'a> for Returns<'_, '_, '_, '_, '_> {
     fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
         let changes = self.conditions.iter().any(|changes| *changes);
         self.found.push((statement.span, changes));
+        if self.chosen > 0 {
+            self.unfixable.push(statement.span);
+        }
         walk::walk_return_statement(self, statement);
     }
 
@@ -1575,6 +1752,10 @@ impl<'a> Visit<'a> for Returns<'_, '_, '_, '_, '_> {
         // runs as plain code, unless a return there is itself a conditional or logical choice
         // that may change: only the early return's report covers that stale choice (review of
         // #166, round 4).
+        // A test that decides the same way on every run, with no changing choice returned
+        // directly: the branch it always takes may still return a choice made once (research
+        // C6, #189: [`Returns::stale_choice`]), whose return alone is reported.
+        let mut chosen = None;
         let changes = truthy.is_none()
             && self.evidence.changes(&statement.test)
             && !((self.evidence.narrowed_read(&statement.test)
@@ -1583,17 +1764,27 @@ impl<'a> Visit<'a> for Returns<'_, '_, '_, '_, '_> {
                 && !statement
                     .alternate
                     .as_ref()
-                    .is_some_and(|alternate| self.changing_choice(alternate)));
-        self.condition(changes, |this| {
-            if truthy != Some(false) {
-                this.visit_statement(&statement.consequent);
-            }
-            if let Some(alternate) = &statement.alternate
-                && truthy != Some(true)
-            {
-                this.visit_statement(alternate);
-            }
-        });
+                    .is_some_and(|alternate| self.changing_choice(alternate))
+                && {
+                    chosen = self.stale_choice(statement);
+                    chosen.is_none()
+                });
+        let branch = |this: &mut Self, statement: &Statement<'a>, taken: bool| {
+            let granted = chosen == Some(taken);
+            this.chosen += usize::from(granted);
+            this.condition(changes && (chosen.is_none() || granted), |this| {
+                this.visit_statement(statement);
+            });
+            this.chosen -= usize::from(granted);
+        };
+        if truthy != Some(false) {
+            branch(self, &statement.consequent, true);
+        }
+        if let Some(alternate) = &statement.alternate
+            && truthy != Some(true)
+        {
+            branch(self, alternate, false);
+        }
     }
 
     fn visit_switch_statement(&mut self, statement: &SwitchStatement<'a>) {

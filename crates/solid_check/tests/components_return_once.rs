@@ -1969,3 +1969,120 @@ fn every_never_changing_signal_a_test_reads_counts_however_many() {
         }
     }
 }
+
+/// Research C6 (#189): a narrowed `if` runs the branch it always takes as plain code; a return
+/// there of a choice made once that may change is still stale, though not returned directly:
+/// a binding holding a snapshot of the choice (JSX branches included), a call of a derived
+/// function whose body is one, a sequence ending in one. Only that return is reported (the
+/// other branch never runs), with no fix: moving the narrowed test into JSX leaves the choice
+/// the one made once. `solid_equiv` `snapshot_choice`: each stale under Solid 2.0.4.
+#[test]
+fn a_narrowed_branch_returning_a_choice_made_once_is_reported() {
+    let declarations = "import { createSignal } from 'solid-js';\nconst [a, setA] = createSignal(false);\nfunction never() { setA(true); }\nconst [b, setB] = createSignal(false);\nexport const flip = () => setB(true);";
+    let choice = "const r = b() ? <i>x</i> : <b>y</b>;";
+    for (body, returned) in [
+        (format!("{choice} if (!a()) return r; return <b>no</b>;"), "return r;"),
+        (format!("{choice} if (!a()) {{ log(); return r; }} return <b>no</b>;"), "return r;"),
+        (format!("{choice} if (a()) return <b>no</b>; else return r;"), "return r;"),
+        (format!("{choice} if (!a()) return (r); return <b>no</b>;"), "return (r);"),
+        (
+            "const r = b() ? 'x' : 'y'; if (!a()) return r; return <b>no</b>;".to_owned(),
+            "return r;",
+        ),
+        (
+            "const r = b() && <i>x</i>; if (!a()) return r; return <b>no</b>;".to_owned(),
+            "return r;",
+        ),
+        (
+            "const r = b() ? <>x</> : null; if (!a()) return r; return <b>no</b>;".to_owned(),
+            "return r;",
+        ),
+        (
+            "if (!a()) return (log(), b() ? <i>x</i> : <b>y</b>); return <b>no</b>;".to_owned(),
+            "return (log(), b() ? <i>x</i> : <b>y</b>);",
+        ),
+        (
+            "const pick = () => b() ? <i>x</i> : <b>y</b>; if (!a()) return pick(); return <b>no</b>;"
+                .to_owned(),
+            "return pick();",
+        ),
+    ] {
+        let source = format!("{declarations}\nexport function App() {{ {body} }}");
+        let diagnostics = check(RULE, &source);
+        assert_eq!(spans(&source, &diagnostics), [returned], "{source}");
+        assert!(diagnostics[0].suggestions.is_empty(), "{source}");
+    }
+    // The initial-literal form of the narrowing too.
+    let source = format!(
+        "import {{ createSignal }} from 'solid-js';\nconst [a, setA] = createSignal(false);\nsetTimeout(() => setA(false));\nconst [b, setB] = createSignal(false);\nexport const flip = () => setB(true);\nexport function App() {{ {choice} if (!a()) return r; return <b>no</b>; }}"
+    );
+    assert_eq!(check(RULE, &source).len(), 1, "{source}");
+    // A prop under the props premise decides the choice: an exported component.
+    let source = format!(
+        "{declarations}\nexport function Child(props) {{ const r = props.on ? <i>x</i> : <b>y</b>; if (!a()) return r; return <b>no</b>; }}"
+    );
+    assert_eq!(check(RULE, &source).len(), 1, "{source}");
+}
+
+/// Research C6's adversarial cases: none is a choice made once that the component returns and
+/// that may change, so each is silent (as on `main`).
+#[test]
+fn a_narrowed_branch_returning_no_stale_choice_is_silent() {
+    let declarations = "import { createSignal, Show } from 'solid-js';\nimport { isServer } from '@solidjs/web';\nconst [a, setA] = createSignal(false);\nfunction never() { setA(true); }\nconst [b, setB] = createSignal(false);\nexport const flip = () => setB(true);\nconst [n, setN] = createSignal(1);\nsetTimeout(() => setN(2));\nconst [still] = createSignal(true);";
+    for body in [
+        // The branch never runs: `a` always holds `false`.
+        "const r = b() ? <i>x</i> : <b>y</b>; if (a()) return r; return <b>no</b>;",
+        "const r = b() ? <i>x</i> : <b>y</b>; if (!a()) return <b>no</b>; else return r;",
+        // Both branches the same: either renders the same.
+        "const r = b() ? <i>x</i> : <i>x</i>; if (!a()) return r; return <b>no</b>;",
+        "const r = b() ? (<i>x</i>) : <i>x</i>; if (!a()) return r; return <b>no</b>;",
+        // A test that never changes, or never flips (`n` only ever `1` or `2`), or reads a
+        // source only on a branch, or is constant in each build.
+        "const r = still() ? <i>x</i> : <b>y</b>; if (!a()) return r; return <b>no</b>;",
+        "const r = n() ? <i>x</i> : <b>y</b>; if (!a()) return r; return <b>no</b>;",
+        "const r = n() && <i>x</i>; if (!a()) return r; return <b>no</b>;",
+        "const r = isServer ? <i>x</i> : <b>y</b>; if (!a()) return r; return <b>no</b>;",
+        "const r = isServer ? b() : <b>y</b>; if (!a()) return r; return <b>no</b>;",
+        "const r = false ? b() : <b>y</b>; if (!a()) return r; return <b>no</b>;",
+        // Read in a tracked slot, not returned as a whole.
+        "const r = b() ? <i>x</i> : <b>y</b>; if (!a()) return <div>{r}</div>; return <b>no</b>;",
+        // A statement before it may skip the return; another return first.
+        "const r = b() ? <i>x</i> : <b>y</b>; if (!a()) { if (cond) return null; return r; } return <b>no</b>;",
+        // Declared after the return (it throws there), written (a `let`), in a block (no
+        // snapshot), through a derived call's `const` (not followed).
+        "if (!a()) return r; const r = b() ? <i>x</i> : <b>y</b>; return <b>no</b>;",
+        "let r = b() ? <i>x</i> : <b>y</b>; r = <u />; if (!a()) return r; return <b>no</b>;",
+        "if (!a()) { const r = b() ? <i>x</i> : <b>y</b>; return r; } return <b>no</b>;",
+        "if (!a()) return pick(); const pick = () => b() ? <i>x</i> : <b>y</b>; return <b>no</b>;",
+        "const pick = () => b() ? <i>x</i> : <b>y</b>; if (!a()) return pick(1); return <b>no</b>;",
+        // A sequence ending in no choice.
+        "if (!a()) return (b(), <i>x</i>); return <b>no</b>;",
+        // `??` chooses by nullishness, which no truthiness proves moves: `b` only ever a
+        // boolean, the choice is `b()` itself, and `false` and `true` both render nothing.
+        "const r = b() ?? <i>x</i>; if (!a()) return r; return <b>no</b>;",
+        "if (!a()) return (log(), b() ?? <i>x</i>); return <b>no</b>;",
+        // In a `<Show>` child function: no component's return.
+        "return <Show when={b()}>{() => { const r = b() ? <i>x</i> : <b>y</b>; if (!a()) return r; return null; }}</Show>;",
+    ] {
+        assert_none(
+            RULE,
+            &format!("{declarations}\nexport function App() {{ {body} }}"),
+        );
+    }
+    // A prop every render site passes the same constant (fact C1): rendered alone, it never
+    // changes.
+    assert_none(
+        RULE,
+        &format!(
+            "{declarations}\nfunction Child(props) {{ const r = props.on ? <i>x</i> : <b>y</b>; if (!a()) return r; return <b>no</b>; }}\nexport function App() {{ return <div><Child on={{true}} /><Child on={{true}} /></div>; }}"
+        ),
+    );
+    // A `const` alias of an object holding the choice: no snapshot of a choice, whatever the
+    // alias writes.
+    assert_none(
+        RULE,
+        &format!(
+            "{declarations}\nexport function App() {{ const box = {{ r: b() ? <i>x</i> : <b>y</b> }}; const alias = box; alias.r = <u />; if (!a()) return box.r; return <b>no</b>; }}"
+        ),
+    );
+}
