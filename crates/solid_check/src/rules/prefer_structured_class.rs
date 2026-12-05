@@ -144,10 +144,7 @@ impl Check for PreferStructuredClass {
             return;
         }
         let hydrates = config.hydratable.known() != Some(&false);
-        if cx.depth().is_err()
-            || !structured(cx, expression, hydrates)
-            || !reruns(cx, expression)
-        {
+        if cx.depth().is_err() || !structured(cx, expression, hydrates) || !reruns(cx, expression) {
             return;
         }
         let Some(render) = cx.render() else {
