@@ -593,7 +593,7 @@ every one tested reported and not reported, every fix applied and re-checked):
   URL sink (`solid_html::url`, by the render facts' namespace per mode) in a build the mode
   facts do not rule out; the value from the compiler's folded text, the printed text of a
   constant, or the constants' known start (`Values::prefix`). No fix; nothing TypeScript
-  rejects; not a component's prop nor an imported constant.
+  rejects; a component's prop only forwarded unchanged and unconditionally; not an imported constant.
 - `solid/no-boolean-enumerated-attribute`: a boolean on `draggable` (`true` bare or `{true}`,
   `{false}`; the constants' attribute value, `CheckCx::attribute_value`) on an HTML element by
   the parser's breakout list (`solid_plan::breaks_out`, not a universal tag), where the state

@@ -22,6 +22,8 @@ let s = "javascript:x"; <a href={s}>              // reported: the compiler fold
 <a href={`javascript:${code}` || "/"}>            // reported: a known start is truthy, `||` keeps it
 <div><a href="javascript:x" prop:href="/"></div>  // reported where the host says a server renders: its markup omits `prop:` and keeps `href`
 <svg><a xlink:href="javascript:x"/></svg>         // reported where TypeScript does not check the file (TS2322 otherwise)
+function Link(props) { return <a href={props.to} />; }
+<Link to="javascript:x" />                        // reported at `to`: the component writes the prop unchanged (below)
 
 // Not reported:
 <a href={`javascript:${code}` && "/"}>            // a known start is truthy: `&&` gives `/`
@@ -36,7 +38,9 @@ let s = "javascript:x"; <a href={s}>              // reported: the compiler fold
 <a href="javascript:x" prop:href="/">             // the DOM keeps the property; the server's markup of a root is not judged
 if (isServer) return <div/>; return isServer ? <a href="javascript:x"/> : <div/>;  // neither build renders it
 <a href={String("javascript:x")}>                 // a replaceable built-in proves nothing
-<Link to="javascript:x" />                        // a component's prop (not a fact yet)
+export function Link(props) { … }; <Link to="javascript:x" />  // other modules may render it
+<a href={props.to + ""} />, <a href={sanitize(props.to)} />     // the value is not forwarded unchanged
+if (/^javascript:/i.test(props.to)) return null; return <a href={props.to} />  // the component checks the prop first
 import { U } from "./urls"; <a href={U} />        // an import, unless a project host's summaries prove it (below)
 ```
 
@@ -69,6 +73,35 @@ The known start (`Values::prefix`) is new too: the constants' answer for a strin
 is known when the rest is not (a template's quasis and known substitutions up to the first
 unknown one, a `+` after a string, through `const`s), kept by node and computed in one pass
 over the question's parts.
+
+## Forwarded by a component (#80 item 1)
+
+`function Link(props) { return <a href={props.to} />; }` then `<Link to="javascript:x" />` is
+reported at the render site's attribute: that is where the URL is written, where the value is
+judged, and where TypeScript judges it against the component's props. Each step is a fact:
+
+| Step | Fact | What it decides |
+| --- | --- | --- |
+| Value gate | the transform's entity decoder; `Values::each_leaf`, `Values::prefix` | the site's attribute is a string, or has a leaf, the constants know is a `javascript:` URL, or a known start that decides it (no compiler fold: a prop is passed at run time). Not `children` (a kept child may write it), not `ref` |
+| Every site seen | `CheckCx::renders_alone` (C1's `Unproven::Sites`) | the component is rendered only by tags of this module: not exported, passed on, stored, `<Dynamic>`- or `createComponent`-rendered |
+| The site's writer | `CheckCx::prop_written_by` (C1's `PropConstancy::writers`) | the props object reads this attribute at the key: its site's last writer, at a site with no spread of a binding, no namespaced or `__proto__` attribute |
+| Only forwards | `CheckCx::props_forwarded` | the parameter (`Tracked::Props`) is used only by member reads: no write at any depth, no method called on it, no alias, argument, spread, rest or other hand-off (`Calls::uses`: each use a member read), no `arguments` read |
+| Decides nothing | `CheckCx::props_forwarded` | each of those reads is a JSX expression container's whole value (`{props.key}`, counted against `Calls::uses`): no condition, check, throw, call or loop of the component computes with a prop, so none can skip the sink for the value it sees (`if (/^javascript:/i.test(props.to)) return …`, `ok(props.to) ? <a …/> : …`, `assertSafe(props.to)`) |
+| Unchanged | `CheckCx::props_forwarded` | a native element's attribute whose whole value is `props.key` (parentheses aside; not `props?.key`, `props["key"]`, `props.key + ""`, a template, a call) |
+| The element | as above | the site may run in the build (M), and the element **runs** whenever the component's body does (`Run::Runs`: no condition the build leaves undecided between them, a component element's among them: not under `<Show>`, `<Match>`, `<For>`, a function child or any component's children); the element emitted, a URL sink in its namespace, its final writer, the site's value printed by that sink in that mode |
+
+The message names the site and the sink (``A `javascript:` URL in `<Link to>`, which writes it
+into `<a href>`: …``); the element's other attributes are not read there, so a form's `action`,
+an `<iframe src>` or a `formaction` say only that the attribute holds a URL. TypeScript is asked
+at the site's attribute for every value, a string written in place too: the component's props
+type judges it, not a native attribute's `string` (`to: \`https://${string}\`` rejects
+`"javascript:x"`, TS2322), so it is reported only where the type layer accepts the attribute or
+TypeScript does not check the file; TS17001 for the name written twice; the sink's spelling is
+gated as a native attribute's.
+
+Each site is judged alone: a safe value, or an unknown one, at another site of the same
+component neither blocks nor adds a report. A second level (`Outer` passing `props.to` to
+`Link`) is silent: the outer site's value is a member read the constants do not know.
 
 ## TypeScript (D12)
 
@@ -107,7 +140,7 @@ never more.
 
 ## Runtime agreement
 
-`crates/solid_equiv/tests/jsx_no_script_url.rs` compiles 85 probes with this compiler and
+`crates/solid_equiv/tests/jsx_no_script_url.rs` compiles 147 probes with this compiler and
 renders them with Solid 2.0.4 in jsdom: the fresh DOM, the server's markup as the parser builds
 it (the hydrating client's container before hydration) and the hydrated DOM. Every attribute is
 read with its element's `namespaceURI` (an `xlink:href` with its own: the XLink attribute, or
@@ -118,8 +151,14 @@ checklist's probes are among them.
 
 ## Not reported (false negatives by design)
 
-- A component's prop forwarded to a URL attribute: whether the props object stays unwritten
-  (`arguments`, a method's `this`, an alias) is not a fact yet.
+- A component's prop where any step above is not proven: a component other modules may
+  render, a site with a spread of a binding or a `__proto__` attribute, a parameter used
+  otherwise than by member reads (`merge`, `omit`, a rest pattern, a method call) or read
+  outside a container's whole value (`const t = props.title`, `onClick={() => use(props.to)}`,
+  even where it decides nothing), a sink under any condition or component element of the
+  component, a value transformed on the way, a second level of forwarding, `children`, a
+  direct call (`Link({ to })`), a member tag (`<icons.Link>`), a component file with no type
+  layer where TypeScript checks it.
 - An imported value the module summaries do not prove constant: a `let`, a `declare const`, a
   declaration file's, an import through a bare specifier or an alias, a cycle or an `export *`
   collision, and any import outside a project host (a compile has no summaries). A project
@@ -146,6 +185,10 @@ facts (planned once per module, on first use), a hash lookup per mode for the si
 and the mode facts' binary search. The corpus gate's total moves by +0.043% against main on
 the same machine (macOS: main +0.211%, this branch +0.254% over the Linux baseline). Linear:
 `tests/jsx_no_script_url.rs::linear` (many URL attributes, many attributes on one element, a
-long concatenation, a template of many substitutions, a chain of `const`s) and the catalog's
-`script-url-*` shapes (elements, a template, repeated attributes, a `const` chain, components
-forwarding a prop, imports).
+long concatenation, a template of many substitutions, a chain of `const`s, many sites of a
+forwarding component, many forwarded keys at one site) and the catalog's `script-url-*` shapes
+(elements, a template, repeated attributes, a `const` chain, components forwarding a prop
+through n levels, n sites of a forwarding component, n forwarded keys, imports). A forwarded
+prop costs nothing until a component tag passes a value the constants judge a script URL; then
+the module is walked once for its forwarding reads, and each component's only-forwards test
+and each key's site writers are computed once.

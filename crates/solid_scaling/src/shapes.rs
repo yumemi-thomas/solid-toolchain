@@ -1278,6 +1278,17 @@ static CONSTRUCTS: &[Construct] = &[
             i + 1
         ))
     )),
+    // Components forwarding a URL prop unchanged into a URL attribute (#80 item 1, reported at
+    // the render site): n render sites of one, and one site passing n keys one forwards.
+    construct!("script-url-forwarded-sites", Siblings, Module, |n| format!(
+        "function L(p) {{ return <a href={{p.to}} title={{p.t}} />; }}\nexport const App = () => <div>{}</div>;",
+        items(n, "", |i| format!("<L to=\"javascript:{i}\" t=\"t\" />"))
+    )),
+    construct!("script-url-forwarded-keys", Siblings, Module, |n| format!(
+        "function L(p) {{ return <div>{}</div>; }}\nexport const App = () => <L {} />;",
+        items(n, "", |i| format!("<a href={{p.u{i}}} />")),
+        items(n, " ", |i| format!("u{i}=\"javascript:{i}\""))
+    )),
     construct!("script-url-imports", Siblings, Module, |n| format!(
         "{}\nexport const App = () => <div>{}</div>;",
         items(n, "\n", |i| format!(

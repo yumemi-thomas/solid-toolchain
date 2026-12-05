@@ -17,8 +17,8 @@
 //! - **silent, missed** (a documented false negative): a run holds one, and the probe says why.
 //!
 //! The reviews' reproducers (sol-pr19, rereview-opus-pr19, rereview-sol-pr19) that concern
-//! native elements are among the probes; the component forwarding and imported constants are
-//! out of the rule (its module documentation) and probed as missed reports.
+//! native elements are among the probes; a prop a component forwards unchanged is probed with
+//! the shapes it must stay silent on (#80 item 1), imported constants as missed reports.
 //!
 //! Needs Node and `pnpm install`, like the harness's other tests.
 #![cfg(feature = "harness")]
@@ -445,11 +445,157 @@ const Inner = () => <div>{isServer ? <a href="javascript:void(0)">s</a> : <b>c</
         r#"let code = "void(0)"; const touch = () => { code = "void(0)"; }; const Inner = () => <a href={/*@static*/ `javascript:${code}`}>x</a>;"#,
         Reported(1),
     ),
-    // ---- Components (out of the rule) ---------------------------------------------------------
+    // ---- Components: a prop forwarded unchanged (#80 item 1) -----------------------------------
+    // Reported at the render site's attribute: the parameter only read by members, every render
+    // site a tag of this module, the site's value judged in place, the element reached.
     probe(
         r#"function Link(props) { return <a href={props.to}>link</a>; }
 const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    probe(
+        r#"const Link = (props) => <div><a href={(props.to)}>link</a></div>;
+const Inner = () => <Link to={"javascript:void(0)"} />;"#,
+        Reported(1),
+    ),
+    probe(
+        r#"const U = "javascript:void(0)"; function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link to={U} />;"#,
+        Reported(1),
+    ),
+    // A known start, evaluated again by the getter at each read: the same start.
+    probe(
+        r#"let code = "void(0)"; const touch = () => { code = "void(1)"; }; function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link to={`javascript:${code}`} />;"#,
+        Reported(1),
+    ),
+    // Entities the transform decodes in a component's string.
+    probe(
+        r#"function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="&#106;avascript&#58;void(0)" />;"#,
+        Reported(1),
+    ),
+    probe(
+        r#"function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="java&Tab;script:void(0)" />;"#,
+        Safe,
+    ),
+    // The same component with a safe value, and with an unknown one, at other sites: only the
+    // proven site.
+    probe(
+        r#"function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <><Link to="/" /><Link to={globalThis.__u} /><Link to="javascript:void(0)" /></>;"#,
+        Reported(1),
+    ),
+    // Read elsewhere as a JSX expression container's whole value only (a `<Show>` beside the
+    // sink); a case variant of the sink in a file TypeScript does not check (an HTML element
+    // lowercases names); two sinks.
+    probe(
+        r#"import { Show } from "solid-js";
+function Link(props) { return <div title={props.title}><Show when={props.on}>{props.title}</Show><a href={props.to}>link</a></div>; }
+const Inner = () => <Link on={false} title="t" to="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    // True reports on other sinks: SVG's `<a href>`; a frame, an object, a lone `formaction`
+    // (one report per site); a `ref` that rewrites `href` (it runs before the attribute's
+    // effect, and the server's markup keeps the URL).
+    probe(
+        r#"function Link(props) { return <svg><a href={props.to}><text>t</text></a></svg>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    probe(
+        r#"function F(props) { return <div><iframe src={props.to} /><object data={props.to} /><button formaction={props.to}>b</button></div>; }
+const Inner = () => <F to="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    probe(
+        r#"function Link(props) { return <a ref={(el) => { el.setAttribute("href", "/"); }} href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    probe(
+        r#"function Link(props) { return <a HREF={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    probe(
+        r#"function Go(props) { return <div><a href={props.to}>link</a><form action={props.to} /></div>; }
+const Inner = () => <Go to="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    // A declaration hoisted past the `return` that renders it.
+    probe(
+        r#"const Inner = () => { return <Link to="javascript:void(0)" />; function Link(props) { return <a href={props.to}>link</a>; } };"#,
+        Reported(1),
+    ),
+    // The same name declared twice: the later declaration runs.
+    probe(
+        r#"const Inner = () => { function Link(props) { return <a href={props.to}>link</a>; } function Link(props) { return <b>{props.to}</b>; } return <Link to="javascript:void(0)" />; };"#,
+        Safe,
+    ),
+    // A key `Object.prototype` holds: the site's own property shadows it.
+    probe(
+        r#"function Link(props) { return <a href={props.toString}>link</a>; }
+const Inner = () => <Link toString="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    // A form's `action` (its other attributes not read here: the held message).
+    probe(
+        r#"function Go(props) { return <form action={props.to}><button>go</button></form>; }
+const Inner = () => <Go to="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    // Rendered only by the server's build: its markup holds the URL, judged under a root whose
+    // tag decides the namespace (a root `<a>`'s is the caller's: #80 item 3, missed).
+    probe(
+        r#"import { isServer } from "@solidjs/web";
+function Link(props) { return <div><a href={props.to}>link</a></div>; }
+const Inner = () => <div>{isServer ? <Link to="javascript:void(0)" /> : null}</div>;"#,
+        Reported(1),
+    ),
+    probe(
+        r#"import { isServer } from "@solidjs/web";
+function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <div>{isServer ? <Link to="javascript:void(0)" /> : null}</div>;"#,
         Missed,
+    ),
+    // The component renders the element only in the client build.
+    probe(
+        r#"import { isServer } from "@solidjs/web";
+function Link(props) { return isServer ? <span>s</span> : <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Reported(1),
+    ),
+    // The site in a branch neither build takes, the element in code that never runs.
+    probe(
+        r#"import { isServer } from "@solidjs/web";
+function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <div>{isServer && !isServer ? <Link to="javascript:void(0)" /> : null}</div>;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { if (false) { return <a href={props.to}>link</a>; } return <span>s</span>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    // Read only in a handler, or through a sanitizer: no element writes it.
+    probe(
+        r#"function Link(props) { return <button onClick={() => { globalThis.__to = props.to; }}>b</button>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"const clean = (url) => (/^javascript:/i.test(url) ? "/blocked" : url);
+function Link(props) { return <a href={clean(props.to)}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    // A later writer of the key at the site.
+    probe(
+        r#"function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" {...{ to: "/" }} />;"#,
+        Safe,
     ),
     // sol-pr19 High: the props object written through an alias (the runtime has `/safe`).
     probe(
@@ -468,10 +614,229 @@ const Inner = () => <Link to="javascript:void(0)" />;"#,
 const Inner = () => <Link init={function () { this.to = "/safe"; }} to="javascript:void(0)" />;"#,
         Safe,
     ),
-    // rereview-sol §5: comment-only children leave the `children` attribute.
+    probe(
+        r#"function Link(props) { Object.assign(props, { to: "/safe" }); return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    // rereview-sol §5: comment-only children leave the `children` attribute (`children` is not
+    // judged: a kept child may write it).
     probe(
         r#"function ChildLink(props) { return <a href={props.children}>link</a>; }
 const Inner = () => <ChildLink children="javascript:void(0)">{/* note */}</ChildLink>;"#,
+        Missed,
+    ),
+    // Missed: a site this module does not show all of, a site whose keys are not all known, a
+    // parameter used otherwise than by member reads, a value changed on the way.
+    probe(
+        r#"import { Dynamic } from "@solidjs/web";
+function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Dynamic component={Link} to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"export function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"const rest = { title: "t" }; function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link {...rest} to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link __proto__={{ title: "t" }} to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"import { merge } from "solid-js";
+function Link(props) { const merged = merge({ to: "/" }, props); return <a href={merged.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"function Link(props) { const { to, ...rest } = props; return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"function Link(props) { return <a href={props.to + ""}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"function Link(props) { return <a href={`${props.to}`}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    // Two levels: the outer site passes a member read, which the constants do not know.
+    probe(
+        r#"function Link(props) { return <a href={props.to}>link</a>; }
+function Outer(props) { return <Link to={props.to} />; }
+const Inner = () => <Outer to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    // Any use of the parameter other than a container's whole value, though it decides
+    // nothing here: missed.
+    probe(
+        r#"function Link(props) { const t = props.title; if (props.on) { void props.to.length; } return <a title={t} href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"function Link(props) { return <a href={props.to} onClick={() => props.to.length}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    // A component that decides whether the sink renders (review B2): on the prop itself, or on
+    // another; through a condition, a throw caught, a closure, an element made and dropped, a
+    // control-flow component, a component that drops its children, a loop.
+    probe(
+        r#"function Link(props) { if (/^javascript:/i.test(props.to)) return <span>blocked</span>; return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"const ok = (u) => !/^javascript:/i.test(u);
+function Link(props) { return ok(props.to) ? <a href={props.to}>link</a> : <span>blocked</span>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"import { Show } from "solid-js";
+function Link(props) { return <Show when={props.to !== "javascript:void(0)"}><a href={props.to}>link</a></Show>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"import { Show } from "solid-js";
+function Link(props) { return <Show when={props.to.startsWith("https:")}><a href={props.to}>link</a></Show>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { return props.to.startsWith("javascript:") ? <span>blocked</span> : <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { return props.ok ? <a href={props.to}>link</a> : <span>no</span>; }
+const Inner = () => <Link ok={false} to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"import { Show } from "solid-js";
+function Link(props) { return <Show when={props.show}><a href={props.to}>link</a></Show>; }
+const Inner = () => <><Link show={true} to="/" /><Link show={false} to="javascript:void(0)" /></>;"#,
+        Safe,
+    ),
+    probe(
+        r#"import { Show } from "solid-js";
+function Link(props) { return <Show when={props.show}>{() => <a href={props.to}>link</a>}</Show>; }
+const Inner = () => <Link show={false} to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"import { Switch, Match } from "solid-js";
+function Link(props) { return <Switch fallback={<span>no</span>}><Match when={props.show}><a href={props.to}>link</a></Match></Switch>; }
+const Inner = () => <Link show={false} to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { if (props.hide) return null; return <a href={props.to}>link</a>; }
+const Inner = () => <><Link to="/" /><Link hide to="javascript:void(0)" /></>;"#,
+        Safe,
+    ),
+    probe(
+        r#"const assertSafe = (u) => { if (/^javascript:/i.test(u)) throw new Error("blocked"); };
+function Link(props) { try { assertSafe(props.to); } catch { return <span>blocked</span>; } return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"const ok = (u) => !/^javascript:/i.test(u);
+function Link(props) { const el = <a href={props.to}>link</a>; return ok(props.to) ? el : <span>blocked</span>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"const ok = (u) => !/^javascript:/i.test(u);
+function Link(props) { const make = () => <a href={props.to}>link</a>; return ok(props.to) ? make() : <span>blocked</span>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { const make = () => <a href={props.to}>link</a>; return <span>s</span>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"import { Show } from "solid-js";
+function Link(props) { return <Show when={false}><a href={props.to}>link</a></Show>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Hide(props) { return <span>h</span>; }
+function Link(props) { return <Hide><a href={props.to}>link</a></Hide>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"import { For } from "solid-js";
+function Link(props) { return <For each={props.items}>{() => <a href={props.to}>link</a>}</For>; }
+const Inner = () => <Link items={[]} to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { for (const u of [props.to].filter((u) => u.startsWith("/"))) return <a href={u}>link</a>; return <span>none</span>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"const open = () => false;
+function Link(props) { return <div>{open() && <a href={props.to}>link</a>}</div>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    // The reviews' other component shapes: a later spread on the sink, `&colon;` (no JSX
+    // decoding), a shadowed component name, a write in a closure nobody calls, the same name
+    // twice at the site (the later one wins); `prop:href` beside `href` and the `ref` key, both
+    // held by the server's markup only (#80 item 5).
+    probe(
+        r#"const extra = { href: "/" }; function Link(props) { return <a href={props.to} {...extra}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript&colon;void(0)" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => { const Link = (p) => <b>{p.to}</b>; return <Link to="javascript:void(0)" />; };"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { const reset = () => { props.to = "/"; }; return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"function Link(props) { return <a href={props.to}>link</a>; }
+const Inner = () => <Link to="javascript:void(0)" to="/" />;"#,
+        Safe,
+    ),
+    probe(
+        r#"function Link(props) { return <a href={props.to} prop:href="/">link</a>; }
+const Inner = () => <Link to="javascript:void(0)" />;"#,
+        Missed,
+    ),
+    probe(
+        r#"function Link(props) { return <a href={props.ref}>link</a>; }
+const Inner = () => <Link ref="javascript:void(0)" />;"#,
         Missed,
     ),
 ];

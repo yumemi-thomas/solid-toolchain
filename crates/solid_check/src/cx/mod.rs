@@ -11,6 +11,7 @@ mod depth;
 mod effects;
 mod escapes;
 mod evaluation;
+mod forwarded;
 mod guards;
 mod host;
 mod imports;
@@ -31,6 +32,7 @@ mod written;
 
 pub use depth::TooDeep;
 pub use effects::Effects;
+pub use forwarded::Forward;
 pub use guards::{Guards, Place, Stabbed, at_or_before};
 pub use host::Loads;
 pub use prototypes::Extended;
@@ -64,6 +66,7 @@ pub struct Shared {
     effects: effects::Cells,
     escapes: escapes::Cells,
     evaluation: evaluation::Cells,
+    forwarded: forwarded::Cells,
     guards: guards::Cells,
     show: show::Cells,
     host: host::Cells,

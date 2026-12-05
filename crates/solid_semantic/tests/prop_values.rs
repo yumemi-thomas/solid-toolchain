@@ -829,3 +829,47 @@ fn repeated_spreads_at_one_site_cost_linear_work() {
         },
     );
 }
+
+/// `PropConstancy::writers`: each site's value with the attribute, child or property it is read
+/// from (its last writer), `None` where the site passes nothing at the key or hides its keys.
+#[test]
+fn each_value_with_its_writer() {
+    let source = module(
+        "const R = { a: 1 };",
+        "<C a=\"x\" /><C /><C a=\"y\" a=\"z\" /><C {...{ a: 1 }} /><C {...R} a=\"w\" /><C {...p} a=\"v\" /><C __proto__={{}} a=\"u\" />",
+    );
+    let writers: Vec<(SiteValue, Option<&str>)> = with_fact(&source, |found, id| {
+        found
+            .writers(id, "a")
+            .unwrap()
+            .map(|(value, span)| {
+                (
+                    value,
+                    span.map(|span| &source[span.start as usize..span.end as usize]),
+                )
+            })
+            .collect()
+    });
+    assert_eq!(
+        writers[..4],
+        [
+            (Constant, Some("a=\"x\"")),
+            (Constant, None),
+            (Constant, Some("a=\"z\"")),
+            (Plain, Some("a: 1")),
+        ]
+    );
+    // A spread `const` (its object passed itself), a spread of a binding, `__proto__`: unknown,
+    // no writer.
+    assert!(
+        writers[4..]
+            .iter()
+            .all(|(value, span)| unknown(*value).is_some() && span.is_none()),
+        "{writers:?}"
+    );
+    // The same values as `PropConstancy::values`.
+    assert_eq!(
+        writers.iter().map(|(value, _)| *value).collect::<Vec<_>>(),
+        values(&source, "a").unwrap()
+    );
+}

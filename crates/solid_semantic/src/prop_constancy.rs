@@ -1205,11 +1205,25 @@ impl PropConstancy {
         id: FnId,
         key: &str,
     ) -> Result<impl Iterator<Item = SiteValue> + '_, Unproven> {
+        Ok(self.writers(id, key)?.map(|(value, _)| value))
+    }
+
+    /// [`PropConstancy::values`], each value with its writer: the attribute, child or property
+    /// the site's value at `key` is read from (`None` where the site passes nothing there, or
+    /// hides it: [`SiteValue::Unknown`]). For a reader holding a site's attribute, to tell
+    /// whether the props object reads that attribute at the key. The same cost.
+    pub fn writers(
+        &self,
+        id: FnId,
+        key: &str,
+    ) -> Result<impl Iterator<Item = (SiteValue, Option<Span>)> + '_, Unproven> {
         let component = self.seen(id).ok_or(Unproven::Sites)?;
         Ok(component.given(key).map(|(site, given)| {
             match site.hidden.or(site.spread.map(Unproven::Spread)) {
-                Some(why) => SiteValue::Unknown(why),
-                None => given.map_or(SiteValue::Constant, |passed| passed.value),
+                Some(why) => (SiteValue::Unknown(why), None),
+                None => given.map_or((SiteValue::Constant, None), |passed| {
+                    (passed.value, Some(passed.span))
+                }),
             }
         }))
     }
