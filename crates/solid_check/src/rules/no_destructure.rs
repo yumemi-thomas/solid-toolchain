@@ -111,8 +111,11 @@
 //! (#192, #195): the props the component's parameter itself, the component rendered by this
 //! module's tags alone and neither writing nor handing on its props object
 //! (`CheckCx::props_unwritten`), and every tag passing, along each local's path, object literals
-//! of data properties down to a value read once or a constant that builds no object
-//! (`CheckCx::props_literal_path`). Anything else may be an object the parent shares with
+//! of data properties down to a value read once, a constant that builds no object, or a
+//! signal's bare read alone or combined by operators that run no code
+//! (`CheckCx::props_literal_path`); a literal the parent's getter builds again at each read
+//! only when every value it holds is such a value or a literal of them (a sibling's `next()`
+//! would run once more per moved read). Anything else may be an object the parent shares with
 //! another prop or a closure (`inbox={BOX} target={BOX}`, `bump={() => BOX.value++}`), builds
 //! anew at each read (`inbox={{ value: { text: t() } }}`: a mutation of the local's object is
 //! lost to the moved reads), or computes in a getter, a method or a proxy trap of its own that
@@ -124,15 +127,32 @@
 //! at every read until a reactive write (`CheckCx::prop_stable`): the component rendered by
 //! this module's tags alone, its props neither written nor handed on, and every tag passing the
 //! key nothing, a string, a value the compiler passes plain (evaluated once), a constant that
-//! builds no object, or a bare read of a signal holding a value (`count()`,
-//! `Origins::value_signal`). Anything else may give each read a new object (`item={{ id }}`:
-//! `item === initial` turns false, a mutation of the local's object is lost, a getter or trap
-//! runs once per read: #192), a new JSX node (`icon={<b />}` rendered twice: one node moves,
-//! two do not), or plain data a call of the component's changed in between
+//! builds no object, a bare read of a signal holding a value (`count()`,
+//! `Origins::value_signal`), or such reads and constants combined by operators that run no code
+//! (`!open()`, `mode() === "edit"`, `on() ? "a" : "b"`, `box() ?? NONE`: what C1 calls a getter
+//! that is not fresh, narrowed to the ones whose value follows the signals alone). An
+//! operator that converts (`` `${box()}` ``, `n() + 1`: the value's `toString` or `valueOf`
+//! runs at each read) or a call that is no signal's read (`next() * 1`: a new value per read)
+//! is not stable, though not fresh either. Anything else may give each read a new object
+//! (`item={{ id }}`: `item === initial` turns false, a mutation of the local's object is lost, a
+//! getter or trap runs once per read: #192), a new JSX node (`icon={<b />}` rendered twice: one
+//! node moves, two do not), or plain data a call of the component's changed in between
 //! (`inbox={BOX.inner}`, then `swap()`: #195). A prop forwarded from the parent's own props,
 //! a memo and a derived signal are not proven (a memo or a derived signal may be pending where
 //! the destructuring read was not). Where every key is constant the pattern is not reported at
 //! all, so the fix remains only where some key is a signal's read. The report stays.
+//!
+//! A key that follows a signal (stable, not passed plain nor constant) keeps its fix only where
+//! every use of its local is read while the component renders (its own code) or where a native
+//! element reads it (once when built, or in the effect the compiler writes, which reads it
+//! again at each change: the update the fix is for). A use read later sees the signal's value
+//! then through the moved read, the one read at render through the local (#224): in a function
+//! written in the component (a handler, a callback, an effect, `onSettled`, a timer, a
+//! `.then`, a `ref` callback, a row or a render prop, a function returned or handed on), in a
+//! component element's attribute or child (the component may read it in a handler of its own;
+//! Solid's `<Show>` and `<For>` too), in a native element's spread, in a class body, or in an
+//! `async` or generator component. The member fix holds its last value to the same rule: a
+//! signal's read there needs every use of the local read at render.
 //!
 //! `solid/reactivity` owns a prop's value bound whole (`const inbox = props.inbox`) and the
 //! signal and store reads, destructured or not: there the question is what was read once, here
@@ -525,6 +545,8 @@ impl<'a> Scan<'_, '_, 'a> {
         let source = narrowing::path(self.cx, member.init);
         // Each local's path below the props: the member's, then its key.
         let mut paths: Vec<KeyPath> = Vec::new();
+        // Each path's local, in the same order.
+        let mut symbols: Vec<SymbolId> = Vec::new();
         match member.pattern {
             BindingPattern::ObjectPattern(pattern) => {
                 if pattern.rest.is_some() {
@@ -541,6 +563,7 @@ impl<'a> Scan<'_, '_, 'a> {
                     let access = member_access(key);
                     let plain = access.starts_with('.');
                     let symbol = local.symbol_id.get()?;
+                    symbols.push(symbol);
                     accesses.insert(symbol, (format!("{}{access}", member.source), plain));
                     if let Some(source) = &source {
                         let mut path = source.clone();
@@ -567,8 +590,10 @@ impl<'a> Scan<'_, '_, 'a> {
         {
             return None;
         }
+        let late = uses.late_in(component);
+        let late: Vec<bool> = symbols.iter().map(|&symbol| late.has(symbol)).collect();
         if self.hands_on_above(component, &paths)
-            || !self.literal_provenance(component, member, &paths)
+            || !self.literal_provenance(component, member, &paths, &late)
         {
             return None;
         }
@@ -633,6 +658,7 @@ impl<'a> Scan<'_, '_, 'a> {
         component: ComponentFn<'_, 'a>,
         member: &Member<'_, 'a>,
         paths: &[KeyPath],
+        late: &[bool],
     ) -> bool {
         let cx = self.cx;
         let params = component.params();
@@ -651,26 +677,33 @@ impl<'a> Scan<'_, '_, 'a> {
         if !cx.renders_alone(id) || !cx.props_unwritten(component, id, &cx.captures(component)) {
             return false;
         }
-        paths.iter().all(|path| {
+        paths.iter().zip(late).all(|(path, &late)| {
             let keys: Vec<&str> = path.iter().map(String::as_str).collect();
-            cx.props_literal_path(id, &keys)
+            cx.props_literal_path(id, &keys, late)
         })
     }
 
     /// Whether every key `pattern` takes is proven to read the same value, the same object, at
     /// every read until a reactive write, at every render site: the component rendered by this
     /// module's tags alone, its props neither written nor handed on, and each key passed plain,
-    /// a constant that builds no object or a bare read of a signal holding a value
-    /// (`CheckCx::prop_stable`). The parameter fix moves each read (`props.inbox`) from the
-    /// destructuring to every use, so the parent's expression runs again there; it may change
-    /// what renders only by following a reactive write. Anything else may give each read a new
-    /// object (an alias's identity, a mutation of the local's, a getter run per read: #192), a
-    /// new JSX node (one node inserted twice moves, two do not), or plain data a call of the
-    /// component's changed in between (#195). Asked last.
+    /// a constant that builds no object, a bare read of a signal holding a value, or such reads
+    /// combined by operators that run no code (`!open()`, `CheckCx::prop_stable`). Neither
+    /// aliasing between keys nor a function of the props called matters here: each key is the
+    /// same object at every read, so a mutation through one local or a closure of the parent's
+    /// is seen alike by the local and the moved read. The parameter fix moves each read
+    /// (`props.inbox`) from the destructuring to every use, so the parent's expression runs
+    /// again there; it may change what renders only by following a reactive write. Anything
+    /// else may give each read a new object (an alias's identity, a mutation of the local's, a
+    /// getter run per read: #192), a new JSX node (one node inserted twice moves, two do not),
+    /// or plain data a call of the component's changed in between (#195). A key that follows a
+    /// signal (stable, not constant: `CheckCx::prop_constant`) needs its local read at render
+    /// only (`late`, [`Uses::late_in`]): read later, the local holds what the component read,
+    /// the moved read what the signal holds then (#224). Asked last.
     fn stable_parameter(
         &self,
         component: ComponentFn<'_, 'a>,
         pattern: &ObjectPattern<'a>,
+        late: &Late,
     ) -> bool {
         let cx = self.cx;
         let Some(id) = cx.calls().function(component.node_id()) else {
@@ -680,7 +713,15 @@ impl<'a> Scan<'_, '_, 'a> {
             && cx.props_unwritten(component, id, &cx.captures(component))
             && pattern.properties.iter().all(|property| {
                 solid_kernel::work::tick();
-                static_key(&property.key).is_some_and(|key| cx.prop_stable(id, key))
+                let local = property
+                    .value
+                    .get_binding_identifier()
+                    .and_then(|local| local.symbol_id.get());
+                static_key(&property.key).is_some_and(|key| {
+                    cx.prop_stable(id, key)
+                        && (!local.is_some_and(|local| late.has(local))
+                            || cx.prop_constant(id, key).is_constant())
+                })
             })
     }
 
@@ -813,7 +854,8 @@ impl<'a> Scan<'_, '_, 'a> {
         // cannot name but through `arguments` (refused above). Handing on a local, or a member
         // of it, gives the code the object `props.inbox` returns, which the moved read sees as
         // the local did, unless the parent's getter builds a new one at each read (#192).
-        if !self.stable_parameter(component, pattern) {
+        let late = uses.late_in(component);
+        if !self.stable_parameter(component, pattern, &late) {
             return None;
         }
         let mut edits = uses.edits;
@@ -865,6 +907,14 @@ struct Uses<'s, 'c, 'a> {
     callees: FxHashSet<ReferenceId>,
     /// The functions around the walk: the component's own is the first.
     functions: u32,
+    /// The component elements around the walk (`<Child …>`, `<Show …>`, `<o.Item …>`): what
+    /// their attributes and children read is handed to code that may read it again later.
+    components: u32,
+    /// The native elements' spread attributes and class bodies around the walk: read when the
+    /// compiler or a later `new` decides.
+    deferred: u32,
+    /// The locals with a use that may run after the render ([`Uses::late`]).
+    late: FxHashSet<SymbolId>,
     /// The type queries around the walk (`typeof local` written in a type).
     types: u32,
     /// What TypeScript narrows in the component; `None` in a file it does not check.
@@ -999,6 +1049,9 @@ impl<'s, 'c, 'a> Uses<'s, 'c, 'a> {
             root: None,
             callees: FxHashSet::default(),
             functions: 0,
+            components: 0,
+            deferred: 0,
+            late: FxHashSet::default(),
             types: 0,
             narrow,
             props: None,
@@ -1009,6 +1062,9 @@ impl<'s, 'c, 'a> Uses<'s, 'c, 'a> {
 
     /// A use of `symbol` replaced here.
     fn used(&mut self, symbol: SymbolId) {
+        if self.functions > 1 || self.components > 0 || self.deferred > 0 {
+            self.late.insert(symbol);
+        }
         if let Some(narrow) = &mut self.narrow {
             narrow.uses.push((symbol, self.functions));
         }
@@ -1093,6 +1149,24 @@ impl<'s, 'c, 'a> Uses<'s, 'c, 'a> {
                 self.refused = true;
             }
             self.callees.insert(reference);
+        }
+    }
+
+    /// The locals whose value may be read after the render, where a signal's read returns what
+    /// the signal holds then (#224): the local keeps what it read when the component ran, the
+    /// moved read follows the signal. Each other use runs while the component renders (its own
+    /// code) or where a native element reads it (once when the element is built, or in the
+    /// effect the compiler writes, which reads it again at each change: the update the fix
+    /// is for).
+    fn late_in(&self, component: ComponentFn<'_, '_>) -> Late {
+        let deferred = match component {
+            ComponentFn::Function(function) => function.r#async || function.generator,
+            ComponentFn::Arrow(arrow) => arrow.r#async,
+        };
+        if deferred {
+            Late::All
+        } else {
+            Late::Some(self.late.clone())
         }
     }
 
@@ -1212,6 +1286,35 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         self.callee(&call.callee);
         walk::walk_call_expression(self, call);
+    }
+
+    // Where a use may be read after the render ([`Uses::late`]).
+    fn visit_jsx_element(&mut self, element: &JSXElement<'a>) {
+        let component = !matches!(
+            element.opening_element.name,
+            JSXElementName::Identifier(_) | JSXElementName::NamespacedName(_)
+        );
+        self.components += u32::from(component);
+        walk::walk_jsx_element(self, element);
+        self.components -= u32::from(component);
+    }
+
+    fn visit_jsx_spread_attribute(&mut self, spread: &JSXSpreadAttribute<'a>) {
+        self.deferred += 1;
+        walk::walk_jsx_spread_attribute(self, spread);
+        self.deferred -= 1;
+    }
+
+    fn visit_jsx_spread_child(&mut self, spread: &JSXSpreadChild<'a>) {
+        self.deferred += 1;
+        walk::walk_jsx_spread_child(self, spread);
+        self.deferred -= 1;
+    }
+
+    fn visit_class(&mut self, class: &Class<'a>) {
+        self.deferred += 1;
+        walk::walk_class(self, class);
+        self.deferred -= 1;
     }
 
     fn visit_ts_type_query(&mut self, query: &TSTypeQuery<'a>) {
@@ -1352,6 +1455,26 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
             self.refused = true;
         }
         walk::walk_jsx_member_expression_object(self, object);
+    }
+}
+
+/// The locals a fix replaces whose value may be read after the render ([`Uses::late_in`]).
+enum Late {
+    /// Every one: the component is `async` or a generator, whose code may run after it returns.
+    All,
+    /// Those with a use in a function written in the component (a handler, a callback, an
+    /// effect, a timer, a `ref`, a row or a render prop), in a component element's attribute or
+    /// child (`<Child onPick={pick} />`, `<Show>{label}</Show>`: the component may read it in
+    /// a handler of its own), in a native element's spread, or in a class body.
+    Some(FxHashSet<SymbolId>),
+}
+
+impl Late {
+    fn has(&self, symbol: SymbolId) -> bool {
+        match self {
+            Late::All => true,
+            Late::Some(late) => late.contains(&symbol),
+        }
     }
 }
 

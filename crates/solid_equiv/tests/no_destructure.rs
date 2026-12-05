@@ -468,6 +468,8 @@ export const App = () => {
         fixed: FIX,
         differs: false,
     },
+    // Read inside a function written in place: withheld since #224 (such a function may run
+    // after a write of the signal), though this one runs at once and renders the same.
     Probe {
         name: "call-jsx-twice",
         once: r#"import { createSignal } from "solid-js";
@@ -479,7 +481,15 @@ export const App = () => {
   return <Twice icon={icon()} />;
 };
 "#,
-        fixed: FIX,
+        fixed: r#"import { createSignal } from "solid-js";
+function Twice(props) {
+  return <><div>{props.icon}</div><div>{(() => props.icon)()}</div></>;
+}
+export const App = () => {
+  const [icon, setIcon] = createSignal(<b>x</b>);
+  return <Twice icon={icon()} />;
+};
+"#,
         differs: false,
     },
     Probe {
@@ -697,7 +707,8 @@ export const App = () => {
         fixed: FIX,
         differs: false,
     },
-    // A node passed on once as a component's child: the same in every mode.
+    // A node passed on once as a component's child: the same in every mode. Withheld since
+    // #224: `label` follows a signal, and a component given it may read it again later.
     Probe {
         name: "component-child-once",
         once: r#"import { createSignal } from "solid-js";
@@ -712,7 +723,18 @@ export const App = () => {
   return <One icon={node} label={label()} />;
 };
 "#,
-        fixed: FIX,
+        fixed: r#"import { createSignal } from "solid-js";
+const [label, setLabel] = createSignal("x");
+export { setLabel };
+function Frame(props) { return <section>{props.children}</section>; }
+function One(props) {
+  return <Frame>{props.icon}{props.label}</Frame>;
+}
+export const App = () => {
+  const node = <b>x</b>;
+  return <One icon={node} label={label()} />;
+};
+"#,
         differs: false,
     },
     // A literal spread at the render site, of a signal's read and a constant: evaluated again at
@@ -923,6 +945,279 @@ export const App = () => <Mailbox inbox={{ value: "before" }} />;
 "#,
         fixed: FIX,
         differs: false,
+    },
+    // C1: a getter combining a signal's reads through operators that run no code (`!`, `===`,
+    // `?:`, `??`) returns the same value, the same object, at every read until a reactive
+    // write. The parameter fix is offered, and renders the same: each value read twice and
+    // compared with the first.
+    Probe {
+        name: "steady-not",
+        once: r#"import { createSignal } from "solid-js";
+const [closed, setClosed] = createSignal(false);
+export { setClosed };
+function Panel({ open }) {
+  const initial = open;
+  return <p>{String(open)}|{String(open)}|{String(open === initial)}</p>;
+}
+export const App = () => <Panel open={!closed()} />;
+"#,
+        fixed: FIX,
+        differs: false,
+    },
+    Probe {
+        name: "steady-strict-equal",
+        once: r#"import { createSignal } from "solid-js";
+const [mode, setMode] = createSignal("edit");
+export { setMode };
+function Panel({ active }) {
+  return <p>{String(active)}|{String(active)}</p>;
+}
+export const App = () => <Panel active={mode() === "edit"} />;
+"#,
+        fixed: FIX,
+        differs: false,
+    },
+    Probe {
+        name: "steady-conditional",
+        once: r#"import { createSignal } from "solid-js";
+const [on, setOn] = createSignal(true);
+export { setOn };
+function Tone({ tone }) {
+  return <p class={tone}>{tone}|{tone}</p>;
+}
+export const App = () => <Tone tone={on() ? "a" : "b"} />;
+"#,
+        fixed: FIX,
+        differs: false,
+    },
+    // `??` choosing a signal's object or a constant one: the same object at every read, a
+    // mutation through the local seen by the moved reads.
+    Probe {
+        name: "steady-nullish-object",
+        once: r#"import { createSignal } from "solid-js";
+const NONE = { value: "-" };
+const [box, setBox] = createSignal({ value: "v" });
+export { setBox };
+function mutate(b) { b.value = "after"; }
+function Mailbox({ inbox }) {
+  const initial = inbox;
+  mutate(inbox);
+  return <p>{inbox.value}|{String(inbox === initial)}</p>;
+}
+export const App = () => <Mailbox inbox={box() ?? NONE} />;
+"#,
+        fixed: FIX,
+        differs: false,
+    },
+    // A literal spread at the tag, behind a getter (`merge(() => ({ … }))`), of such values.
+    Probe {
+        name: "steady-spread",
+        once: r#"import { createSignal } from "solid-js";
+const [closed, setClosed] = createSignal(false);
+export { setClosed };
+function Panel({ open, n }) {
+  return <p>{String(open)}|{String(open)}|{n}</p>;
+}
+export const App = () => <Panel {...{ open: !closed(), n: 1 }} />;
+"#,
+        fixed: FIX,
+        differs: false,
+    },
+    // The one child, behind a getter returning such a value.
+    Probe {
+        name: "steady-child",
+        once: r#"import { createSignal } from "solid-js";
+const [closed, setClosed] = createSignal(false);
+export { setClosed };
+function Panel({ children }) {
+  return <p>{String(children)}|{String(children)}</p>;
+}
+export const App = () => <Panel>{!closed()}</Panel>;
+"#,
+        fixed: FIX,
+        differs: false,
+    },
+    // Beside a spread of a `const` literal no other code reaches, the attribute the key's last
+    // writer; and a key `Object.prototype` holds, absent at the other site (the prototype's
+    // method, read alike by the local and the moved read).
+    Probe {
+        name: "steady-beside-const-spread",
+        once: r#"import { createSignal } from "solid-js";
+const [closed, setClosed] = createSignal(false);
+export { setClosed };
+const P = { n: 1 };
+function Panel({ open, toString }) {
+  return <p>{String(open)}|{typeof toString}|{String(open)}</p>;
+}
+export const App = () => <><Panel {...P} open={!closed()} toString={!closed()} /><Panel open={!closed()} n={2} /></>;
+"#,
+        fixed: FIX,
+        differs: false,
+    },
+    // Not every getter C1 calls not fresh reads the same at each read: an operator's result
+    // over a call that is no signal's read is a new value per read (`Getter { fresh: false }`).
+    // Main's fix shows `1|2` where the source shows `1|1`: withheld.
+    Probe {
+        name: "unfresh-call-per-read",
+        once: r#"let n = 0;
+const next = () => ++n;
+function Ids({ id }) {
+  return <p>{id}|{id}</p>;
+}
+export const App = () => <Ids id={next() * 1} />;
+"#,
+        fixed: r#"let n = 0;
+const next = () => ++n;
+function Ids(props) {
+  return <p>{props.id}|{props.id}</p>;
+}
+export const App = () => <Ids id={next() * 1} />;
+"#,
+        differs: true,
+    },
+    // A conversion runs the value's own code at each read: a signal's object whose `toString`
+    // counts, in a template. Withheld.
+    Probe {
+        name: "unfresh-conversion-per-read",
+        once: r#"import { createSignal } from "solid-js";
+const [box, setBox] = createSignal({ n: 0, toString() { return "v" + ++this.n; } });
+export { setBox };
+function Label({ label }) {
+  return <p>{label}|{label}</p>;
+}
+export const App = () => <Label label={`${box()}`} />;
+"#,
+        fixed: r#"import { createSignal } from "solid-js";
+const [box, setBox] = createSignal({ n: 0, toString() { return "v" + ++this.n; } });
+export { setBox };
+function Label(props) {
+  return <p>{props.label}|{props.label}</p>;
+}
+export const App = () => <Label label={`${box()}`} />;
+"#,
+        differs: true,
+    },
+    // A leaf a call reassigns (`let`, no reactive write): the moved read sees the new value.
+    // Withheld.
+    Probe {
+        name: "unfresh-reassigned-leaf",
+        once: r#"import { createSignal } from "solid-js";
+let TONE = "a";
+function swap() { TONE = "b"; }
+const [on, setOn] = createSignal(true);
+export { setOn };
+function Tone({ tone }) {
+  swap();
+  return <p>{tone}</p>;
+}
+export const App = () => <Tone tone={on() ? TONE : "c"} />;
+"#,
+        fixed: r#"import { createSignal } from "solid-js";
+let TONE = "a";
+function swap() { TONE = "b"; }
+const [on, setOn] = createSignal(true);
+export { setOn };
+function Tone(props) {
+  swap();
+  return <p>{props.tone}</p>;
+}
+export const App = () => <Tone tone={on() ? TONE : "c"} />;
+"#,
+        differs: true,
+    },
+    // A value passed plain, at keys proven disjoint, no function of the props called: a call
+    // of the module's own (no site fact sees it) changes the object the member fix reads
+    // through. Withheld (the member fix needs a literal at every site).
+    Probe {
+        name: "plain-disjoint-module-call",
+        once: r#"const BOX = { value: "before" };
+function swap() { BOX.value = "after"; }
+function Mailbox(props) {
+  const { value } = props.inbox;
+  swap();
+  return <p>{value}</p>;
+}
+export const App = () => <Mailbox inbox={BOX} />;
+"#,
+        fixed: r#"const BOX = { value: "before" };
+function swap() { BOX.value = "after"; }
+function Mailbox(props) {
+  swap();
+  return <p>{props.inbox.value}</p>;
+}
+export const App = () => <Mailbox inbox={BOX} />;
+"#,
+        differs: true,
+    },
+    // A constant behind a getter that builds a new object at each read
+    // (`SiteValue::Constant`, an equal value, not the same object): the mutation of the local's
+    // is lost to the moved reads. Withheld.
+    Probe {
+        name: "constant-new-object",
+        once: r#"import { createSignal } from "solid-js";
+const LABELS = { a: "x" };
+const [label, setLabel] = createSignal("l");
+export { setLabel };
+function Row({ item, label }) {
+  item.push("!");
+  return <p>{item.join(",")}{label}</p>;
+}
+export const App = () => <Row item={[LABELS.a]} label={label()} />;
+"#,
+        fixed: r#"import { createSignal } from "solid-js";
+const LABELS = { a: "x" };
+const [label, setLabel] = createSignal("l");
+export { setLabel };
+function Row(props) {
+  props.item.push("!");
+  return <p>{props.item.join(",")}{props.label}</p>;
+}
+export const App = () => <Row item={[LABELS.a]} label={label()} />;
+"#,
+        differs: true,
+    },
+    // The member fix through a literal the parent's getter builds again at each read, every
+    // value in it stable: a signal's object at the local, a constant beside it. The local and
+    // the moved read are the same object; a mutation through the local is seen by both.
+    Probe {
+        name: "steady-member-literal",
+        once: r#"import { createSignal } from "solid-js";
+const [box, setBox] = createSignal({ text: "v" });
+export { setBox };
+function mutate(b) { b.text = "after"; }
+function Mailbox(props) {
+  const { value } = props.inbox;
+  const initial = value;
+  mutate(value);
+  return <p>{value.text}|{String(value === initial)}</p>;
+}
+export const App = () => <Mailbox inbox={{ value: box(), n: 1 }} />;
+"#,
+        fixed: FIX,
+        differs: false,
+    },
+    // The member fix through a literal the parent's getter builds again at each read, beside
+    // a value of code with effects (`id: next()`): each moved read runs it once more.
+    Probe {
+        name: "literal-sibling-call",
+        once: r#"let n = 0;
+const next = () => ++n;
+function Count() { return <i>{n}</i>; }
+function Mailbox(props) {
+  const { value } = props.inbox;
+  return <p>{value}{value}<Count /></p>;
+}
+export const App = () => <Mailbox inbox={{ value: "x", id: next() }} />;
+"#,
+        fixed: r#"let n = 0;
+const next = () => ++n;
+function Count() { return <i>{n}</i>; }
+function Mailbox(props) {
+  return <p>{props.inbox.value}{props.inbox.value}<Count /></p>;
+}
+export const App = () => <Mailbox inbox={{ value: "x", id: next() }} />;
+"#,
+        differs: true,
     },
 ];
 

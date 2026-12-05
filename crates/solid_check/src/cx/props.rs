@@ -149,10 +149,11 @@ impl CheckCx<'_, '_> {
     }
 
     /// Whether every render site of the component `id` is a tag passing, along `path`, object
-    /// literals of data properties down to a stable value ([`PropConstancy::literal`]). Built
-    /// only for a component this module renders alone.
-    pub fn props_literal_path(&self, id: FnId, path: &[&str]) -> bool {
-        self.renders_alone(id) && self.prop_constancy().literal(id, path)
+    /// literals of data properties down to a stable value, a fixed one when the reader reads
+    /// it after the render too (`late`, [`PropConstancy::literal`]). Built only for a
+    /// component this module renders alone.
+    pub fn props_literal_path(&self, id: FnId, path: &[&str], late: bool) -> bool {
+        self.renders_alone(id) && self.prop_constancy().literal(id, path, late)
     }
 
     /// Whether every render site of `id` is a tag of this module, from the call graph alone

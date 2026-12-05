@@ -142,7 +142,14 @@ data properties down to a stable value (`PropConstancy::literal`):
   setter, method, spread, computed key or `__proto__`, and the key given once at the tag;
 - the last key's value is stable: the compiler passes the attribute plain (evaluated once when
   the tag runs), or the value is a constant the evaluation fact proves that builds no object
-  (not a literal, a call, `new`, a function or JSX).
+  (not a literal, a call, `new`, a function or JSX), a bare read of a signal holding a value,
+  or such reads and constants combined by operators that run no code (`!`, `typeof`, `void`,
+  `===`, `!==`, `?:`, `&&`, `||`, `??`);
+- behind a getter (the attribute is not passed plain), every value the literal holds, at any
+  depth, is a nested literal of data or stable as above: the whole literal is built again at
+  each moved read, its siblings of the path included. On main before C1's consumer, `inbox={{
+  value: "x", id: next() }}` kept the fix, and each moved read of `props.inbox.value` called
+  `next()` once more (probe `literal-sibling-call`, a different render in every mode).
 
 The objects the moved read goes through are then built by the parent's JSX and held by no code
 but the component's own, which the hand-off and write checks above already watch. They run no
@@ -163,11 +170,20 @@ hands on its props, and every tag passes every key the pattern takes one of
 - a bare read of a signal holding a value (`inbox={box()}`, with `const [box, setBox] =
   createSignal(…)` imported from Solid, never written, its initial value not a function:
   `Origins::value_signal`). It returns the same value, the same object, until its setter runs:
-  the reactive write the fix is meant to follow.
+  the reactive write the fix is meant to follow;
+- such reads and constants that build no object, combined by operators that run no code
+  whatever their operands hold: `!`, `typeof`, `void`, `===`, `!==`, `?:`, `&&`, `||`, `??`
+  (`open={!closed()}`, `active={mode() === "edit"}`, `tone={on() ? "a" : "b"}`,
+  `inbox={box() ?? NONE}`). The value follows the signals and nothing else (research C1's
+  render-site values: a getter that is not fresh, narrowed to these).
 
 Not stable: `ref`, JSX, a child that is not text or plain, a call, a member read of plain data,
 a memo or a derived signal (computed, and possibly pending where the destructuring read was
-not), a signal read inside a larger expression (`box() ?? {}`), a prop the parent forwards (its
+not), a signal read inside an expression that builds an object or converts
+(`box() ?? {}`; `` `${box()}` `` and `n() + 1` run the value's `toString` or `valueOf` at each
+read), an operator over a call that is no signal's read (`next() * 1`: C1 calls the getter not
+fresh, yet it is a new value at each read; probe `unfresh-call-per-read`), a binding a call may
+reassign (`on() ? TONE : "c"` with `let TONE`), a prop the parent forwards (its
 own parent may compute it at each read), a literal spread at the tag that computes any of its
 values anew (the compiler passes it as a function source, evaluated again at the read of every
 key), and any key a spread of a binding gives (`<A {...P} />`: the moved read runs `P.inbox`
@@ -176,6 +192,37 @@ again, after a call may have written it; probe `site-spread-binding`).
 Where every key is constant, the pattern is not reported at all (the constancy exception), so
 the parameter fix remains only where some key is a signal's read; in practice it nearly
 disappears (below). That is the cost of the principle, accepted.
+
+**A key that follows a signal is read at render only (#224).** A signal's read, alone or under
+operators that run no code, is the same until the signal is written, and a handler runs after
+that: the local keeps what the component read, the moved read returns what the signal holds
+then (`open={!closed()}`, one button calling `setClosed(true)`, another logging `open`: `true`
+before the fix, `false` after). So for such a key the fix is kept only where every use of the
+local is read while the component renders (its own code, not a function written in it) or where
+a native element reads it (once when built, or in the effect the compiler writes, which reads
+it again at each change: the update the fix is for). Withheld for a use in a function written
+in the component (a handler, a callback, an effect, `onSettled`, a timer, a `.then`, a `ref`
+callback, a row or a render prop, a function returned or handed on, even one called at once),
+in a component element's attribute or child (`<Child x={open} />`, `<Show>{open}</Show>`: the
+component may read it in a handler of its own), in a native element's spread, in a class body,
+and in an `async` or generator component. A key passed plain or constant is the same forever:
+its local may be read anywhere. The member fix holds a signal's read at the end of its literal
+path to the same rule. Before this, main offered the fix for a bare read used in a handler
+(`open={closed()}`); the fix gate's reproductions `no-destructure-handler-*.tsx` keep these
+withheld, and `no-destructure-handler-tracked.tsx` and `no-destructure-handler-given.tsx` (the
+local given as a native element's handler, read once when the element is built) keep the fix
+where the reads are at render.
+
+**What C1 does not change.** Aliasing between keys (`<A inbox={BOX} target={BOX} />`) does not
+matter to the parameter fix: each key is the same object at every read, so a mutation through
+one local, or a closure of the parent's called (#195), is seen alike by the local and the moved
+read. It would matter to the member fix, which reads below the key at each use, but there a
+value the parent names is not enough even when C1 proves the keys disjoint and no function of
+the props is called: a call of the module's own may change the object
+(`plain-disjoint-module-call`: `inbox={BOX}`, then `swap()` writes `BOX.value`). So the member
+fix keeps needing object literals at every site, and C1's `Constant` is not enough for the
+parameter fix either: a constant behind a getter may build an equal object at each read
+(`item={[LABELS.a]}`, probe `constant-new-object`).
 
 What the fix may still change, by design: a reactive write before the moved read. A component
 that sets the signal in its setup (`setBox("after")`, then `{inbox}`) renders the new value

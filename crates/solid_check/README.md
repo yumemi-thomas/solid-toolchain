@@ -239,7 +239,11 @@ what guarantees a check is read-only.
   (`props.f()`) is no hand-off when every site's value there is inert
   (`PropConstancy::inert_method`: an arrow, a function literal or a frozen `const` literal's
   method of no parameter returning a constant, naming neither `this`, `super` nor
-  `arguments`; #207), and a frozen literal's member (`f={o.m}`) is constant.
+  `arguments`; #207), and a frozen literal's member (`f={o.m}`) is constant. A getter
+  combining signal reads and constants through operators that run no code (`!open()`,
+  `mode() === "edit"`, `on() ? "a" : "b"`) is stable (`CheckCx::prop_stable`, never fresh),
+  which keeps `no-destructure`'s parameter fix where every use of the local is read at render
+  (#224).
 - `CheckCx::comments()` and `CheckCx::comment_meaning(span)` (FACTS2 K): the module's comment
   table (`solid_syntax::comments::CommentTable`, the module's own slot, shared with the
   compile's `requireImportSource` and refresh readers) and what the comments starting inside a

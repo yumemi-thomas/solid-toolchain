@@ -148,7 +148,10 @@
 //! compiler writes it as a data property (the JSX facts' decision, the evaluation fact not
 //! asked), else [`SiteValue::Constant`] when the caller's `constant` or a frozen literal
 //! proves it, else [`SiteValue::Getter`], `fresh` when a read may return a new object (it
-//! builds one, [`builds_object`], or reads a member or a global, whose getter may).
+//! builds one, [`builds_object`], or reads a member or a global, whose getter may), never when
+//! [`PropConstancy::stable`] proves it the same object at every read until a reactive write
+//! (a bare read of a signal holding a value, or such reads and constants combined by operators
+//! that run no code: `!closed()`, `mode() === "edit"`, `on() ? "a" : "b"`).
 //!
 //! [`PropConstancy::aliased`] is [`Aliasing::Shared`] when some site passes the same binding at
 //! both keys, [`Aliasing::Disjoint`] when at every site one of them is a primitive, or absent
@@ -290,7 +293,11 @@ pub enum SiteValue {
     /// at each read (an object or array literal, a function, a call, `new`, a regular
     /// expression, JSX: [`builds_object`]; or a member read or a global's, which may run a
     /// getter that builds one: `get item() { return {}; }`); otherwise each read returns what
-    /// it reads (a binding of the module, an operator's result).
+    /// it reads (a binding of the module, an operator's result). Never fresh where
+    /// [`PropConstancy::stable`] proves the getter the same object at every read until a
+    /// reactive write (a bare read of a signal holding a value, `box()`, or such reads combined
+    /// by operators that run no code, `!closed()`). Not fresh is not the same value: `next() *
+    /// 1` is a new number at each read.
     Getter { fresh: bool },
     /// Not known at this site, and why: a spread or a namespaced attribute that hides every key
     /// ([`Unproven::Spread`], [`Unproven::Namespaced`]; any spread of a binding, in
@@ -518,12 +525,16 @@ struct Component {
     literals: FxHashMap<Vec<CompactStr>, LiteralPath>,
 }
 
-/// What the tags pass at a key path inside object literals ([`Component::literals`]).
+/// What the tags pass at a key path inside object literals ([`Component::literals`]): how many
+/// tags pass one there, whether every one is an object literal there, whether every one is
+/// stable (the same value, the same object, at every read until a reactive write), and whether
+/// every one is fixed (no reactive write changes it either: evaluated once, or a constant).
 #[derive(Clone, Copy, Debug)]
 struct LiteralPath {
     tags: u32,
     object: bool,
     stable: bool,
+    fixed: bool,
 }
 
 /// A spread `const` literal's keys ([`PropConstancy::consts`]).
@@ -722,10 +733,12 @@ impl Component {
                 tags: 0,
                 object: true,
                 stable: true,
+                fixed: true,
             });
             slot.tags += 1;
             slot.object &= found.object;
             slot.stable &= found.stable;
+            slot.fixed &= found.fixed;
         }
         self.records.push(Site {
             hidden: None,
@@ -1338,8 +1351,10 @@ impl PropConstancy {
     /// every key at it known (no spread of unknown keys, no namespaced attribute), and every tag
     /// passes at the key nothing, a string, a value the compiler passes plain (evaluated once
     /// when the tag runs), a constant that builds no object ([`builds_object`]: not a literal,
-    /// a call, `new`, a function or JSX) or a bare read of a signal holding a value
-    /// ([`PropConstancy::find_reading`]); a direct call or a row passes a constant. Never
+    /// a call, `new`, a function or JSX), a bare read of a signal holding a value
+    /// ([`PropConstancy::find_reading`]), or such reads and constants combined by operators that
+    /// run no code (`!`, `typeof`, `void`, `===`, `!==`, `?:`, `&&`, `||`, `??`: `!closed()`,
+    /// `mode() === "edit"`, `Tags::steady`); a direct call or a row passes a constant. Never
     /// `ref`, JSX, a child that is not text or plain, a key a spread of a binding gives, a key
     /// nor a getter computing anew: a new object, a new node, a getter with
     /// effects, plain data a call of the component's may change.
@@ -1377,11 +1392,17 @@ impl PropConstancy {
     /// `path`'s first key an object literal of data properties ([`literal_paths`]), each key
     /// of `path` but the last naming such a literal again, and the last one a stable value:
     /// `props.inbox.value` (`["inbox", "value"]`) reads at every tag what the tag wrote
-    /// there (`inbox={{ value: v }}`, `v` evaluated once or constant), through objects that no
-    /// code but the component's own holds, and that hold no getter, method or prototype of
-    /// their own. `false` for a path of fewer than two keys, a component with a spread or a
-    /// namespaced attribute at a tag, or rendered by a direct call or a row callback.
-    pub fn literal(&self, id: FnId, path: &[&str]) -> bool {
+    /// there (`inbox={{ value: v }}`, `v` evaluated once, constant or a signal's read alone or
+    /// combined by operators that run no code), through objects that no code but the
+    /// component's own holds, and that hold no getter, method or prototype of their own; a
+    /// literal built again at each read only when every value in it is such a value
+    /// ([`literal_paths`]: a sibling with effects would run once more per read). `late`: the
+    /// reader reads the value after the render too (a handler, a callback), where a signal's
+    /// read returns what the signal holds then: the last value must then be fixed, evaluated
+    /// once or constant, at every tag (#224). `false` for a path of fewer than two keys, a
+    /// component with a spread or a namespaced attribute at a tag, or rendered by a direct
+    /// call or a row callback.
+    pub fn literal(&self, id: FnId, path: &[&str], late: bool) -> bool {
         let Some(component) = self.seen(id) else {
             return false;
         };
@@ -1402,7 +1423,10 @@ impl PropConstancy {
                 return false;
             };
             let last = index + 1 == path.len();
-            if found.tags != component.tags || (!last && !found.object) || (last && !found.stable) {
+            if found.tags != component.tags
+                || (!last && !found.object)
+                || (last && !(found.stable && (found.fixed || !late)))
+            {
                 return false;
             }
         }
@@ -1552,8 +1576,10 @@ impl Tags<'_> {
         } else if fixed {
             SiteValue::Constant
         } else {
+            // A getter returning the same object at every read until a reactive write
+            // (`stable`) never builds one.
             SiteValue::Getter {
-                fresh: self.fresh(expression),
+                fresh: !stable && self.fresh(expression),
             }
         };
         let frozen = match unwrapped(expression) {
@@ -1627,11 +1653,12 @@ impl Tags<'_> {
         if plain {
             found
         } else {
+            let stable = self.steady(expression);
             Found {
                 value: SiteValue::Getter {
-                    fresh: self.fresh(expression),
+                    fresh: !stable && self.fresh(expression),
                 },
-                stable: (self.reads)(expression),
+                stable,
                 frozen: None,
                 ..found
             }
@@ -1676,7 +1703,11 @@ impl Tags<'_> {
                                         key,
                                         expression,
                                         plain,
-                                        constant,
+                                        &|value| {
+                                            (constant(value) && !builds_object(value))
+                                                || self.steady(value)
+                                        },
+                                        &|value| constant(value) && !builds_object(value),
                                         &mut summary.literals,
                                     );
                                     self.found(key, expression, plain, span)
@@ -2006,14 +2037,67 @@ impl Tags<'_> {
 
     /// Whether `expression`, passed plain or not (`plain`), is constant, and whether it is the
     /// same value, the same object, at every read ([`PropConstancy::stable`]): plain, a
-    /// constant that builds no object, or a bare read of a signal holding a value (`reads`).
+    /// constant that builds no object, or [`Tags::steady`] (a bare read of a signal holding a
+    /// value, `reads`, or such reads combined by operators that run no code).
     fn value(&self, expression: &Expression<'_>, plain: bool) -> (bool, bool) {
         if plain {
             return (true, true);
         }
         let fixed = (self.constant)(expression);
-        let stable = (fixed && !builds_object(expression)) || (self.reads)(expression);
+        let stable = (fixed && !builds_object(expression)) || self.steady(expression);
         (fixed, stable)
+    }
+
+    /// Whether a getter returning `expression` returns the same value, the same object, at
+    /// every read until a reactive write, and runs no code of the program's but signal reads:
+    /// a bare read of a signal holding a value (`reads`: `box()`), or an expression of the
+    /// operators that run no code whatever their operands hold (`!`, `typeof`, `void`, `===`,
+    /// `!==`, `?:`, `&&`, `||`, `??`) over such reads and constants that build no object
+    /// (`!closed()`, `mode() === "edit"`, `on() ? "a" : "b"`, `box() ?? NONE`). Its value
+    /// then follows the signals it reads and nothing else. Not an operator that converts its
+    /// operand (`+`, `-`, `<`, `==`, a template: an object's `valueOf`, `toString` or
+    /// `Symbol.toPrimitive` runs, which may count its calls), `in` or `instanceof` (a proxy's
+    /// `has` trap, `Symbol.hasInstance`); not a call that is no bare signal read
+    /// (`next() * 1`: a value per read), a member, or a binding the evaluation fact does not
+    /// prove constant (a `let` a call reassigns). A worklist over the operands, entered only
+    /// when the value is no bare read: what a getter of a constant or a bare read is, is
+    /// asked as before.
+    fn steady(&self, expression: &Expression<'_>) -> bool {
+        if (self.reads)(expression) {
+            return true;
+        }
+        if !runs_no_code(unwrapped(expression)) {
+            return false;
+        }
+        let mut stack = vec![expression];
+        while let Some(expression) = stack.pop() {
+            solid_kernel::work::tick();
+            let expression = unwrapped(expression);
+            match expression {
+                Expression::UnaryExpression(unary) if runs_no_code(expression) => {
+                    stack.push(&unary.argument);
+                }
+                Expression::BinaryExpression(binary) if runs_no_code(expression) => {
+                    stack.push(&binary.left);
+                    stack.push(&binary.right);
+                }
+                Expression::ConditionalExpression(conditional) => {
+                    stack.push(&conditional.test);
+                    stack.push(&conditional.consequent);
+                    stack.push(&conditional.alternate);
+                }
+                Expression::LogicalExpression(logical) => {
+                    stack.push(&logical.left);
+                    stack.push(&logical.right);
+                }
+                leaf => {
+                    if !((self.reads)(leaf) || ((self.constant)(leaf) && !builds_object(leaf))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// A spread of an object literal of plain data properties at static keys: each its own
@@ -2094,20 +2178,27 @@ fn data_object(object: &ObjectExpression<'_>) -> bool {
 /// path is an object when its value is such a literal, and stable when it reads the same value,
 /// the same object, at every read of the prop: always when the compiler passes the attribute
 /// plain (evaluated once, when the tag runs); behind a getter (the literal built again at each
-/// read) when the value is constant and builds no object ([`builds_object`]). An object built
-/// behind a getter is new at each read, which nothing else holds: what matters is what it
-/// holds.
+/// read) when the value is `stable` (a constant that builds no object, a bare read of a signal
+/// holding a value, or such reads combined by operators that run no code: [`Tags::steady`]).
+/// An object built behind a getter is new at each read, which nothing else holds: what matters
+/// is what it holds. Behind a getter every value the literal holds, at any depth, runs again at
+/// each read of the prop, a sibling of the path's too (`inbox={{ value: "x", id: next() }}`:
+/// each moved read of `props.inbox.value` calls `next()` once more). So such a literal shows
+/// no path unless every value in it is a nested literal of data or `stable`. A path is fixed
+/// when no reactive write changes it either: plain, or `fixed` (a constant that builds no
+/// object).
 fn literal_paths(
     key: &str,
     expression: &Expression<'_>,
     plain: bool,
-    constant: &dyn Fn(&Expression<'_>) -> bool,
+    stable: &dyn Fn(&Expression<'_>) -> bool,
+    fixed: &dyn Fn(&Expression<'_>) -> bool,
     out: &mut Vec<(Vec<CompactStr>, LiteralPath)>,
 ) {
     let Expression::ObjectExpression(object) = unwrapped(expression) else {
         return;
     };
-    if !data_object(object) {
+    if !data_object(object) || !(plain || quiet(object, stable)) {
         return;
     }
     let root = vec![CompactStr::from(key)];
@@ -2117,6 +2208,7 @@ fn literal_paths(
             tags: 1,
             object: true,
             stable: plain,
+            fixed: plain,
         },
     ));
     let mut stack = vec![(root, &**object)];
@@ -2142,6 +2234,7 @@ fn literal_paths(
                             tags: 1,
                             object: true,
                             stable: plain,
+                            fixed: plain,
                         },
                     ));
                     stack.push((child, &**inner));
@@ -2151,7 +2244,8 @@ fn literal_paths(
                     LiteralPath {
                         tags: 1,
                         object: false,
-                        stable: plain || (constant(value) && !builds_object(value)),
+                        stable: plain || stable(value),
+                        fixed: plain || fixed(value),
                     },
                 )),
             }
@@ -2167,6 +2261,50 @@ fn known(value: Value, relies: bool) -> Option<Const> {
         Value::Known(Const::Array(_)) => None,
         Value::Known(value) if !relies => Some(value),
         _ => None,
+    }
+}
+
+/// Whether evaluating the object literal `object` again runs nothing but what `stable` allows
+/// ([`literal_paths`] behind a getter): every value, at any depth, a nested literal of data
+/// ([`data_object`], up to [`LITERAL_DEPTH`] keys) or `stable`. A worklist.
+fn quiet(object: &ObjectExpression<'_>, stable: &dyn Fn(&Expression<'_>) -> bool) -> bool {
+    let mut stack = vec![(1, object)];
+    while let Some((depth, object)) = stack.pop() {
+        for property in &object.properties {
+            solid_kernel::work::tick();
+            let ObjectPropertyKind::ObjectProperty(property) = property else {
+                return false;
+            };
+            match unwrapped(&property.value) {
+                Expression::ObjectExpression(inner)
+                    if depth + 1 < LITERAL_DEPTH && data_object(inner) =>
+                {
+                    stack.push((depth + 1, &**inner));
+                }
+                value if stable(value) => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Whether `expression` is an operator that runs no code of the program's whatever its operands
+/// hold ([`Tags::steady`]): `!`, `typeof`, `void`, `===`, `!==`, `?:`, `&&`, `||`, `??`. Each
+/// tests or compares without converting an object (no `valueOf`, `toString`,
+/// `Symbol.toPrimitive`, proxy trap or `Symbol.hasInstance`). Its operands are not looked at.
+fn runs_no_code(expression: &Expression<'_>) -> bool {
+    match expression {
+        Expression::UnaryExpression(unary) => matches!(
+            unary.operator,
+            UnaryOperator::LogicalNot | UnaryOperator::Typeof | UnaryOperator::Void
+        ),
+        Expression::BinaryExpression(binary) => matches!(
+            binary.operator,
+            BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
+        ),
+        Expression::ConditionalExpression(_) | Expression::LogicalExpression(_) => true,
+        _ => false,
     }
 }
 
