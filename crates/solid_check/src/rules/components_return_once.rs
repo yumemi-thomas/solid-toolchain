@@ -12,7 +12,9 @@
 //! source that changes (the evaluation fact's certain slot, `Slots::certain`: an accessor's call, a store's
 //! member, whose writer the module shows, a memo's whose value `Timing::changes` shows changes,
 //! not one that re-runs to the same value, #149; through a proven `untrack(fn)` too, read once
-//! there), or, under the props premise (Solid's contract: a parent may pass any prop as a
+//! there; through a call of a derived accessor the component declares, `const open = () =>
+//! s()`, whose body makes such a read: `Slots::derived`, fact C7, the body read by
+//! [`settled_at`] too), or, under the props premise (Solid's contract: a parent may pass any prop as a
 //! getter), a member of the component's props at a key not constant at every render site
 //! (`CheckCx::props_member_constant`), a snapshot of such a read (a `const` holding it,
 //! `Captures::snapshot`, or a `const` the component initializes from such a condition read
@@ -79,6 +81,7 @@ use oxc_syntax::symbol::SymbolId;
 use rustc_hash::FxHashMap;
 use solid_kernel::{Edit, Span, Suggestion};
 use solid_semantic::calls::{Changes, SolidPrimitive, Tracked};
+use solid_semantic::evaluation::derived_body;
 use solid_semantic::snapshots::Captures;
 
 use super::narrowing::{Props, narrowed_in, union_free_props};
@@ -541,6 +544,8 @@ struct Evidence<'s, 'c, 'a, 'f> {
     consts: OnceCell<Vec<(SymbolId, &'f Expression<'a>)>>,
     /// [`Evidence::truthiness`], on first use.
     truthiness: OnceCell<FxHashMap<SymbolId, bool>>,
+    /// [`Evidence::derived`], on first use.
+    derived: OnceCell<FxHashMap<SymbolId, &'f Expression<'a>>>,
 }
 
 impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
@@ -554,6 +559,7 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
             aliases: OnceCell::new(),
             consts: OnceCell::new(),
             truthiness: OnceCell::new(),
+            derived: OnceCell::new(),
         }
     }
 
@@ -583,7 +589,8 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
     /// a memo's or a store's read that changes, `CheckCx::slots`); or, through the operators,
     /// members, calls and literals evaluated whenever the expression is (not a logical's right
     /// or a conditional's branch the constants do not select, nothing after a `?.`, nothing
-    /// inside a function), a member of one of the component's props objects not proven
+    /// inside a function), a call of one of the component's derived accessors whose body makes
+    /// such a read ([`Evidence::derived_read`], fact C7), a member of one of the component's props objects not proven
     /// constant at every render site (the props premise, `CheckCx::props_member_constant`), a
     /// snapshot (`Captures::snapshot`: a `const` holding such a read once; not one a type
     /// decides, of a computed source that does not change, or of props constant at every site,
@@ -700,6 +707,11 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
                         }
                         _ => {}
                     }
+                }
+                // A derived accessor's call: its body's certain read, read whenever it runs
+                // (fact C7, `Slots::derived`).
+                Expression::CallExpression(call) if self.derived_read(node, call) => {
+                    return true;
                 }
                 Expression::CallExpression(call) => {
                     work.push(&call.callee);
@@ -947,6 +959,51 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
         }
     }
 
+    /// Whether `call` (the part `node`) is a call of one of the component's derived accessors
+    /// whose body makes a changing read whenever it runs: the evaluation fact's derived slot
+    /// (`Slots::derived`, fact C7: a `const` arrow with no parameter whose body is an
+    /// expression, used only by calls, called where it is initialized), held to the same
+    /// policy as [`Evidence::changing_read`] (a memo's read only when its value is shown to
+    /// change). Only an accessor the component's own run declares ([`Evidence::derived`]):
+    /// [`settled_at`] reads its body, so a test whose truthiness every value of that read
+    /// shares stays settled (`const open = () => s()`, `s` written `1` then `2`).
+    fn derived_read(&self, node: &Expression<'_>, call: &CallExpression<'_>) -> bool {
+        let cx = self.cx;
+        let Expression::Identifier(callee) = super::unwrap_ts(&call.callee) else {
+            return false;
+        };
+        let declared = callee
+            .reference_id
+            .get()
+            .and_then(|reference| cx.facts.scoping.get_reference(reference).symbol_id())
+            .is_some_and(|symbol| self.derived().contains_key(&symbol));
+        if !declared {
+            return false;
+        }
+        match cx.slots(node).derived {
+            Some(evidence) if evidence.kind == Tracked::Memo => self.memo_changes(evidence.symbol),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// The bodies of the derived functions the component's own run declares
+    /// ([`Evidence::consts`] whose initializer is an arrow with no parameter, not `async`,
+    /// whose body is an expression: `solid_semantic::evaluation::derived_body`), by binding.
+    /// Each call evaluates its body again, so [`settled_at`] reads a call through it. On first
+    /// use.
+    fn derived(&self) -> &FxHashMap<SymbolId, &'f Expression<'a>> {
+        self.derived.get_or_init(|| {
+            self.consts()
+                .iter()
+                .filter_map(|&(symbol, init)| {
+                    solid_kernel::work::tick();
+                    Some((symbol, derived_body(super::unwrap_ts(init))?))
+                })
+                .collect()
+        })
+    }
+
     /// Whether `test`, an `if`'s test, never changes as a whole: every leaf it evaluates, on
     /// any branch, is invariant or a direct read of a plain signal proven never to change
     /// (`Slots::never`: [`solid_semantic::calls::Calls::never`], no use of its setter that can
@@ -1045,9 +1102,14 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
         self.truthiness.get_or_init(|| {
             let mut settled = FxHashMap::default();
             for &(symbol, init) in self.consts() {
-                if let Some(truthy) =
-                    settled_at(self.cx, init, SETTLED_DEPTH, Some(&settled), false)
-                {
+                if let Some(truthy) = settled_at(
+                    self.cx,
+                    init,
+                    SETTLED_DEPTH,
+                    Some(&settled),
+                    Some(self.derived()),
+                    false,
+                ) {
                     settled.insert(symbol, truthy);
                 }
             }
@@ -1057,7 +1119,14 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
 
     /// [`settled_at`], through the component's `const`s ([`Evidence::truthiness`]).
     fn settled(&self, test: &Expression<'_>) -> Option<bool> {
-        settled_at(self.cx, test, SETTLED_DEPTH, Some(self.truthiness()), false)
+        settled_at(
+            self.cx,
+            test,
+            SETTLED_DEPTH,
+            Some(self.truthiness()),
+            Some(self.derived()),
+            false,
+        )
     }
 
     /// Whether `test`'s truthiness is settled by what every value of the sources it reads
@@ -1067,7 +1136,15 @@ impl<'s, 'c, 'a, 'f> Evidence<'s, 'c, 'a, 'f> {
     /// change ([`Evidence::changes`]), never to choose which branch is walked or which read is
     /// evidence (a branch it opens may hold a read that is no evidence otherwise).
     fn flips_never(&self, test: &Expression<'_>) -> bool {
-        settled_at(self.cx, test, SETTLED_DEPTH, Some(self.truthiness()), true).is_some()
+        settled_at(
+            self.cx,
+            test,
+            SETTLED_DEPTH,
+            Some(self.truthiness()),
+            Some(self.derived()),
+            true,
+        )
+        .is_some()
     }
 
     fn aliases(&self) -> &FxHashMap<SymbolId, bool> {
@@ -1348,6 +1425,7 @@ fn settled_at(
     test: &Expression<'_>,
     depth: usize,
     bindings: Option<&FxHashMap<SymbolId, bool>>,
+    derived: Option<&FxHashMap<SymbolId, &Expression<'_>>>,
     ranges: bool,
 ) -> Option<bool> {
     solid_kernel::work::tick();
@@ -1371,8 +1449,21 @@ fn settled_at(
             .and_then(|symbol| bindings?.get(&symbol).copied());
     }
     let depth = depth.checked_sub(1)?;
-    let at = |node: &Expression<'_>| settled_at(cx, node, depth, bindings, ranges);
+    let at = |node: &Expression<'_>| settled_at(cx, node, depth, bindings, derived, ranges);
     match test {
+        // A derived function's call evaluates its body: as settled as the body is.
+        Expression::CallExpression(call)
+            if !call.optional
+                && call.arguments.is_empty()
+                && let Expression::Identifier(callee) = super::unwrap_ts(&call.callee)
+                && let Some(body) = callee
+                    .reference_id
+                    .get()
+                    .and_then(|reference| cx.facts.scoping.get_reference(reference).symbol_id())
+                    .and_then(|symbol| derived?.get(&symbol)) =>
+        {
+            at(body)
+        }
         Expression::UnaryExpression(unary) => match unary.operator {
             UnaryOperator::LogicalNot => at(&unary.argument).map(|truthy| !truthy),
             UnaryOperator::Typeof => Some(true),

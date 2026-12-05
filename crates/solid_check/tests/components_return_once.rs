@@ -1969,3 +1969,106 @@ fn every_never_changing_signal_a_test_reads_counts_however_many() {
         }
     }
 }
+
+/// Fact C7 (#65 item 9): a test that calls one of the component's derived accessors reads what
+/// the accessor's body reads, whenever it runs (`Slots::derived`). Each test is held to the same
+/// answer as the body written in place: reported where the body is, silent where its
+/// truthiness never flips (`Calls::range`, read through the body by `settled_at`), where the
+/// read never changes, or on a branch the constants do not decide. Runtime: `solid_equiv`
+/// `evaluation` `D*` (the read re-runs the computation that evaluates the call).
+#[test]
+fn a_derived_accessor_reads_what_its_body_reads() {
+    let page = |accessors: &str, test: &str| {
+        format!(
+            "import {{ createSignal, createMemo, createStore, untrack }} from 'solid-js';\nexport function App(props) {{\nconst [b, setB] = createSignal(0);\nsetTimeout(() => setB(1));\nconst [t, setT] = createSignal(1);\nsetTimeout(() => setT(2));\nconst [c] = createSignal(0);\nconst [st, setSt] = createStore({{ on: false }});\nsetTimeout(() => setSt('on', true));\nconst m = createMemo(() => b() + 1);\nlet x = Math.random() > 0.5;\n{accessors}\nif ({test}) return <i>yes</i>;\nreturn <b>no</b>;\n}}"
+        )
+    };
+    // (accessors, test through them, the same test written in place, reported)
+    for (accessors, test, inline, reported) in [
+        ("const open = () => b();", "open()", "b()", 1),
+        ("const open = () => b() > 0;", "!open()", "!(b() > 0)", 1),
+        ("const on = () => st.on;", "on() && 1", "st.on && 1", 1),
+        ("const big = () => m() > 1;", "big()", "m() > 1", 1),
+        ("const open = () => b();", "1 + open()", "1 + b()", 1),
+        ("const open = () => b() && t();", "open()", "b() && t()", 1),
+        // Its truthiness never flips: `t` is `1` then `2`.
+        ("const open = () => t();", "open()", "t()", 0),
+        ("const open = () => t() || b();", "open()", "t() || b()", 0),
+        // Nothing writes `c`.
+        ("const open = () => c();", "open()", "c()", 0),
+        // On a branch the constants do not decide.
+        ("const open = () => b();", "x && open()", "x && b()", 0),
+        (
+            "const open = () => (x ? b() : 0);",
+            "open()",
+            "x ? b() : 0",
+            0,
+        ),
+    ] {
+        assert_eq!(
+            check(RULE, &page("", inline)).len(),
+            reported,
+            "{inline} written in place"
+        );
+        let source = page(accessors, test);
+        assert_eq!(check(RULE, &source).len(), reported, "{source}");
+    }
+    // Not followed (silent): the accessor escapes, is not an arrow of that shape, is called
+    // before its declarator or through another accessor (one level), or is shadowed by one
+    // that reads nothing.
+    for (accessors, test) in [
+        ("const open = () => b(); untrack(open);", "open()"),
+        (
+            "const open = () => b(); const memo = createMemo(open);",
+            "open()",
+        ),
+        ("const open = () => b(); props.ref?.(open);", "open()"),
+        ("let open = () => b();", "open()"),
+        ("const open = function () { return b(); };", "open()"),
+        ("const open = () => { return b(); };", "open()"),
+        ("const open = async () => b();", "open()"),
+        ("const open = (n) => b();", "open()"),
+        ("const open = () => b();", "open(1)"),
+        ("const open = () => b();", "open?.()"),
+        (
+            "const inner = () => b(); const open = () => inner();",
+            "open()",
+        ),
+        ("const a1 = () => a2(); const a2 = () => a1();", "a1()"),
+        ("const open = () => props.open;", "open()"),
+    ] {
+        assert_none(RULE, &page(accessors, test));
+    }
+    // Called before its declarator: the test runs before the binding is initialized.
+    assert_none(
+        RULE,
+        "import { createSignal } from 'solid-js';\nexport function App() {\nconst [b, setB] = createSignal(0);\nsetTimeout(() => setB(1));\nif (open()) return <i>yes</i>;\nconst open = () => b();\nreturn <b>no</b>;\n}",
+    );
+    // Shadowed: the test's `open` is the inner one, which reads nothing.
+    assert_none(
+        RULE,
+        "import { createSignal } from 'solid-js';\nexport function App() {\nconst [b, setB] = createSignal(0);\nsetTimeout(() => setB(1));\nconst open = () => b();\n{\nconst open = () => 1;\nif (open()) return <i>yes</i>;\n}\nreturn <b>no</b>;\n}",
+    );
+    // Declared outside the component (the module's top level): not one the component's own run
+    // declares, so its body is not read for the test's truthiness: silent.
+    assert_none(
+        RULE,
+        "import { createSignal } from 'solid-js';\nconst [b, setB] = createSignal(0);\nsetTimeout(() => setB(1));\nconst open = () => b();\nexport const App = () => {\nif (open()) return <i>yes</i>;\nreturn <b>no</b>;\n};",
+    );
+}
+
+/// The ternary form, with its fix: `<Show when={open()}>` calls the accessor in JSX, where its
+/// body's read is tracked again.
+#[test]
+fn a_derived_accessor_in_a_final_conditional() {
+    let source = "import { createSignal } from 'solid-js';\nexport function App() {\n  const [b, setB] = createSignal(0);\n  setTimeout(() => setB(1));\n  const open = () => b() > 0;\n  return open() ? <i>yes</i> : <b>no</b>;\n}";
+    let diagnostics = check(RULE, source);
+    assert_eq!(
+        spans(source, &diagnostics),
+        ["open() ? <i>yes</i> : <b>no</b>"]
+    );
+    assert_eq!(
+        fixed_by(RULE, source, &diagnostics[0], 0),
+        "import { createSignal, Show } from 'solid-js';\nexport function App() {\n  const [b, setB] = createSignal(0);\n  setTimeout(() => setB(1));\n  const open = () => b() > 0;\n  return <Show when={open()} fallback={<b>no</b>}><i>yes</i></Show>;\n}"
+    );
+}

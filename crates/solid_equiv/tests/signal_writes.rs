@@ -91,6 +91,11 @@
 //!   shown (an optimistic or a derived signal) holding `false` before `||` (only a proof
 //!   folds), a derived signal's read beside a held one.
 //!
+//! - **Fact C7** (`c7-*`): a test calling one of the component's derived accessors
+//!   (`const open = () => b()`) reads its body: reported and stale where the body written in
+//!   place is; silent and equal where its truthiness never flips or its read never changes;
+//!   silent and stale where the accessor is not followed (passed to `untrack`, one level).
+//!
 //! Needs Node and `pnpm install`, like the harness's other tests.
 #![cfg(feature = "harness")]
 
@@ -2954,6 +2959,122 @@ const n = createMemo(() => b());"#,
         shape: Shape::Snapshot,
         rule: REACTIVITY,
         reported: true,
+        stale: true,
+    }, // Fact C7 (#65 item 9): a test calling one of the component's derived accessors reads its
+    // body whenever it runs (`Slots::derived`): reported, stale, where the body written in place
+    // is. Its truthiness settled by every value (`t` is `1` then `2`), its read never changing,
+    // or the accessor not followed (passed to `untrack`, through another accessor, its body a
+    // prop's read: recall left): silent.
+    Probe {
+        name: "c7-derived-signal",
+        declarations: r#""#,
+        local: r#"const [b, setB] = createSignal(0);
+setTimeout(() => setB(1));
+const open = () => b();"#,
+        condition: r#"open()"#,
+        shape: Shape::Return,
+        rule: CRO,
+        reported: true,
+        stale: true,
+    },
+    Probe {
+        name: "c7-derived-negated-compare",
+        declarations: r#""#,
+        local: r#"const [b, setB] = createSignal(0);
+setTimeout(() => setB(1));
+const open = () => b() > 0;"#,
+        condition: r#"!open()"#,
+        shape: Shape::Return,
+        rule: CRO,
+        reported: true,
+        stale: true,
+    },
+    Probe {
+        name: "c7-derived-memo",
+        declarations: r#""#,
+        local: r#"const [b, setB] = createSignal(0);
+setTimeout(() => setB(1));
+const m = createMemo(() => b() + 1);
+const big = () => m() > 1;"#,
+        condition: r#"big()"#,
+        shape: Shape::Return,
+        rule: CRO,
+        reported: true,
+        stale: true,
+    },
+    Probe {
+        name: "c7-derived-store",
+        declarations: r#""#,
+        local: r#"const [st, setSt] = createStore({ on: false });
+setTimeout(() => setSt((d) => { d.on = true; }));
+const on = () => st.on;"#,
+        condition: r#"on()"#,
+        shape: Shape::Return,
+        rule: CRO,
+        reported: true,
+        stale: true,
+    },
+    Probe {
+        name: "c7-derived-and",
+        declarations: r#""#,
+        local: r#"const [b, setB] = createSignal(0);
+setTimeout(() => setB(1));
+const [t, setT] = createSignal(1);
+setTimeout(() => setT(2));
+const open = () => b() && t();"#,
+        condition: r#"open()"#,
+        shape: Shape::Return,
+        rule: CRO,
+        reported: true,
+        stale: true,
+    },
+    Probe {
+        name: "c7-derived-flip-never",
+        declarations: r#""#,
+        local: r#"const [t, setT] = createSignal(1);
+setTimeout(() => setT(2));
+const open = () => t();"#,
+        condition: r#"open()"#,
+        shape: Shape::Return,
+        rule: CRO,
+        reported: false,
+        stale: false,
+    },
+    Probe {
+        name: "c7-derived-unwritten",
+        declarations: r#""#,
+        local: r#"const [c] = createSignal(0);
+const open = () => c();"#,
+        condition: r#"open()"#,
+        shape: Shape::Return,
+        rule: CRO,
+        reported: false,
+        stale: false,
+    },
+    Probe {
+        name: "c7-derived-untracked",
+        declarations: r#"import { untrack } from "solid-js";"#,
+        local: r#"const [b, setB] = createSignal(0);
+setTimeout(() => setB(1));
+const open = () => b();
+untrack(open);"#,
+        condition: r#"open()"#,
+        shape: Shape::Return,
+        rule: CRO,
+        reported: false,
+        stale: true,
+    },
+    Probe {
+        name: "c7-derived-nested",
+        declarations: r#""#,
+        local: r#"const [b, setB] = createSignal(0);
+setTimeout(() => setB(1));
+const inner = () => b();
+const open = () => inner();"#,
+        condition: r#"open()"#,
+        shape: Shape::Return,
+        rule: CRO,
+        reported: false,
         stale: true,
     },
 ];
