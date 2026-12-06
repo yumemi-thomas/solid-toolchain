@@ -153,11 +153,17 @@
 //! Solid's `<Show>` and `<For>` too), in a native element's spread, in a class body, or in an
 //! `async` or generator component. The member fix holds its last value to the same rule: a
 //! signal's read there needs every use of the local read at render. So does a use the
-//! compiler reads in an effect beside code that does more than read (a call but the globals
-//! `String`, `Number`, `Boolean` and `Math`'s, `new`, a tagged template, an assignment,
-//! `++`/`--`), in a native element's attribute or child or a fragment's child: the effect runs
-//! that code again at each write, where it ran once (`{Child({ x: open })}` creates a new
-//! `Child`). An event handler's or a `ref`'s value is read once, at render.
+//! compiler reads in an effect, in a native element's attribute or child or a fragment's
+//! child, unless that expression only reads bindings through operators that run no code
+//! (`quiet`: no call, global or not, no member read, conversion, `new`, assignment or JSX) and,
+//! for an attribute, every attribute of the same template does too (the compiler reads them
+//! in one effect): the effect runs that code again at each write, where it ran once
+//! (`{Child({ x: open })}` creates a new `Child`; `data-other={make()}` beside the moved read
+//! calls `make` again; `Math.random()` draws again). And a use in an attribute the runtime sets
+//! as a live property or whose write starts the element's own work (`value`, `checked`,
+//! `open`, `src`, `prop:…`: `LIVE`), or anywhere in a custom element or a native element given
+//! a `ref` (their code runs at each write). An event handler's or a `ref`'s value is read
+//! once, at render.
 //!
 //! Any use of a local in a `ref`'s value refuses every fix, for every key: the compiler
 //! assigns a value that is not a function (`ref={r}` is `r = el`), and `props.r = el` writes a
@@ -933,6 +939,23 @@ struct Uses<'s, 'c, 'a> {
     /// The next expression container is an event handler's or a `ref`'s value, which the
     /// compiler reads once at render, never in an effect.
     untracked_value: bool,
+    /// The next expression container is a native element's attribute value, which the
+    /// compiler reads in its template's one effect, with every other attribute of the template
+    /// ([`Template`]).
+    attribute_value: bool,
+    /// The attributes around the walk the runtime sets as a live property or that start
+    /// work of the element's own (`value`, `checked`, `open`, `src`, `prop:…`: [`LIVE`]), and
+    /// the custom elements (`<my-el>`, `is=`), whose code runs at each write: a use there is
+    /// late.
+    lives: u32,
+    /// The expression containers and component elements around the walk: a native element
+    /// starts a template of its own when this differs from its parent template's.
+    containers: u32,
+    /// The native elements' templates around the walk, innermost last ([`Template`]).
+    templates: Vec<Template>,
+    /// The module names a `MutationObserver`: its code may see every DOM write an update
+    /// makes (`takeRecords()`, a callback), so every local is late ([`Uses::late_in`]).
+    observed: bool,
     /// The expression containers around the walk the compiler may read in an effect of its
     /// own, innermost last ([`Effect`]).
     effects: Vec<Effect>,
@@ -1075,6 +1098,11 @@ impl<'s, 'c, 'a> Uses<'s, 'c, 'a> {
             late: FxHashSet::default(),
             refs: 0,
             untracked_value: false,
+            attribute_value: false,
+            lives: 0,
+            containers: 0,
+            templates: Vec::new(),
+            observed: cx.source().contains("MutationObserver"),
             effects: Vec::new(),
             types: 0,
             narrow,
@@ -1086,7 +1114,7 @@ impl<'s, 'c, 'a> Uses<'s, 'c, 'a> {
 
     /// A use of `symbol` replaced here.
     fn used(&mut self, symbol: SymbolId) {
-        if self.functions > 1 || self.components > 0 || self.deferred > 0 {
+        if self.functions > 1 || self.components > 0 || self.deferred > 0 || self.lives > 0 {
             self.late.insert(symbol);
         }
         // A `ref` the compiler assigns when its value is not a function: `ref={r}` compiles to
@@ -1104,39 +1132,6 @@ impl<'s, 'c, 'a> Uses<'s, 'c, 'a> {
         }
         if let Some(narrow) = &mut self.narrow {
             narrow.uses.push((symbol, self.functions));
-        }
-    }
-
-    /// Code that does more than read runs here: a call (`String`, `Number`, `Boolean` and
-    /// `Math`'s, the globals, excepted), `new`, a tagged template, an assignment, `++`/`--`,
-    /// `delete`. In an expression container the compiler reads in an effect, it runs again at
-    /// each change of what the effect tracks.
-    fn runs_code(&mut self) {
-        let functions = self.functions;
-        if let Some(effect) = self.effects.last_mut()
-            && effect.functions == functions
-        {
-            effect.runs_code = true;
-        }
-    }
-
-    /// Whether `callee` is a global the walk knows reads only (`String(x)`, `Math.max(a, b)`):
-    /// it converts its arguments, as the local's read would.
-    fn reading_callee(&self, callee: &Expression<'_>) -> bool {
-        let global = |identifier: &IdentifierReference<'_>, names: &[&str]| {
-            names.contains(&identifier.name.as_str())
-                && identifier.reference_id.get().is_some_and(|reference| {
-                    self.scoping.get_reference(reference).symbol_id().is_none()
-                })
-        };
-        match unwrap_ts(callee) {
-            Expression::Identifier(identifier) => {
-                global(identifier, &["String", "Number", "Boolean"])
-            }
-            Expression::StaticMemberExpression(member) => {
-                matches!(&member.object, Expression::Identifier(object) if global(object, &["Math"]))
-            }
-            _ => false,
         }
     }
 
@@ -1229,10 +1224,11 @@ impl<'s, 'c, 'a> Uses<'s, 'c, 'a> {
     /// effect the compiler writes, which reads it again at each change: the update the fix
     /// is for).
     fn late_in(&self, component: ComponentFn<'_, '_>) -> Late {
-        let deferred = match component {
-            ComponentFn::Function(function) => function.r#async || function.generator,
-            ComponentFn::Arrow(arrow) => arrow.r#async,
-        };
+        let deferred = self.observed
+            || match component {
+                ComponentFn::Function(function) => function.r#async || function.generator,
+                ComponentFn::Arrow(arrow) => arrow.r#async,
+            };
         if deferred {
             Late::All
         } else {
@@ -1355,25 +1351,7 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         self.callee(&call.callee);
-        if !self.reading_callee(&call.callee) {
-            self.runs_code();
-        }
         walk::walk_call_expression(self, call);
-    }
-
-    fn visit_new_expression(&mut self, new: &NewExpression<'a>) {
-        self.runs_code();
-        walk::walk_new_expression(self, new);
-    }
-
-    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        self.runs_code();
-        walk::walk_assignment_expression(self, assignment);
-    }
-
-    fn visit_update_expression(&mut self, update: &UpdateExpression<'a>) {
-        self.runs_code();
-        walk::walk_update_expression(self, update);
     }
 
     // A `ref`'s value refuses the fix ([`Uses::used`]); an event handler's and a `ref`'s are
@@ -1391,10 +1369,18 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
                 matches!(name.namespace.name.as_str(), "on" | "oncapture"),
             ),
         };
+        let live = match &attribute.name {
+            JSXAttributeName::Identifier(name) => LIVE.contains(&name.name.as_str()),
+            JSXAttributeName::NamespacedName(_) => !handler,
+        };
         self.refs += u32::from(reference);
+        self.lives += u32::from(live);
         self.untracked_value = reference || handler;
+        self.attribute_value = !self.untracked_value;
         walk::walk_jsx_attribute(self, attribute);
         self.untracked_value = false;
+        self.attribute_value = false;
+        self.lives -= u32::from(live);
         self.refs -= u32::from(reference);
     }
 
@@ -1404,30 +1390,93 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
     // than read, which ran once with the local, now runs again at each write
     // (`{Child({ x: open })}` creates a new `Child`, its state anew).
     fn visit_jsx_expression_container(&mut self, container: &JSXExpressionContainer<'a>) {
+        self.containers += 1;
+        let attribute = std::mem::take(&mut self.attribute_value);
         if std::mem::take(&mut self.untracked_value) {
             walk::walk_jsx_expression_container(self, container);
+            self.containers -= 1;
             return;
         }
         self.effects.push(Effect {
             functions: self.functions,
-            runs_code: false,
             locals: Vec::new(),
         });
         walk::walk_jsx_expression_container(self, container);
         let effect = self.effects.pop().expect("pushed above");
-        if effect.runs_code {
+        let quiet = container
+            .expression
+            .as_expression()
+            .is_none_or(|expression| quiet(expression));
+        if attribute && let Some(template) = self.templates.last_mut() {
+            template.quiet &= quiet;
+            template.locals.extend(effect.locals.iter().copied());
+        }
+        if !quiet {
             self.late.extend(effect.locals);
         }
+        self.containers -= 1;
     }
 
-    // Where a use may be read after the render ([`Uses::late`]).
+    // Where a use may be read after the render ([`Uses::late`]), and the templates whose one
+    // effect reads every attribute ([`Template`]).
     fn visit_jsx_element(&mut self, element: &JSXElement<'a>) {
+        let opening = &element.opening_element;
         let component = !matches!(
-            element.opening_element.name,
+            opening.name,
             JSXElementName::Identifier(_) | JSXElementName::NamespacedName(_)
         );
+        // A custom element (or a namespaced tag, not known): its code runs at each attribute
+        // write (`attributeChangedCallback`) and may observe its children.
+        let custom = match &opening.name {
+            JSXElementName::Identifier(name) => name.name.contains('-'),
+            JSXElementName::NamespacedName(_) => true,
+            _ => false,
+        } || opening.attributes.iter().any(|attribute| {
+            matches!(attribute, JSXAttributeItem::Attribute(attribute)
+                if matches!(&attribute.name, JSXAttributeName::Identifier(name) if name.name == "is"))
+        });
+        // A native element given a `ref`: its code holds the element and may wrap what the
+        // runtime calls on it at each write (`el.setAttribute = …`).
+        let referenced = !component
+            && opening.attributes.iter().any(|attribute| {
+                matches!(attribute, JSXAttributeItem::Attribute(attribute)
+                    if matches!(&attribute.name, JSXAttributeName::Identifier(name) if name.name == "ref"))
+            });
+        let custom = custom || referenced;
         self.components += u32::from(component);
+        self.lives += u32::from(custom);
+        self.containers += u32::from(component);
+        let template = !component
+            && self
+                .templates
+                .last()
+                .is_none_or(|template| template.containers != self.containers);
+        if template {
+            self.templates.push(Template {
+                containers: self.containers,
+                quiet: true,
+                locals: Vec::new(),
+            });
+        }
+        // A native element's spread takes its attributes into the runtime's `spread`.
+        if !component
+            && opening
+                .attributes
+                .iter()
+                .any(|attribute| matches!(attribute, JSXAttributeItem::SpreadAttribute(_)))
+            && let Some(template) = self.templates.last_mut()
+        {
+            template.quiet = false;
+        }
         walk::walk_jsx_element(self, element);
+        if template {
+            let template = self.templates.pop().expect("pushed above");
+            if !template.quiet {
+                self.late.extend(template.locals);
+            }
+        }
+        self.containers -= u32::from(component);
+        self.lives -= u32::from(custom);
         self.components -= u32::from(component);
     }
 
@@ -1543,7 +1592,6 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
     fn visit_unary_expression(&mut self, unary: &UnaryExpression<'a>) {
         if unary.operator == UnaryOperator::Delete {
             self.refused = true;
-            self.runs_code();
         }
         walk::walk_unary_expression(self, unary);
     }
@@ -1566,7 +1614,6 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
 
     fn visit_tagged_template_expression(&mut self, tagged: &TaggedTemplateExpression<'a>) {
         self.callee(&tagged.tag);
-        self.runs_code();
         walk::walk_tagged_template_expression(self, tagged);
     }
 
@@ -1594,17 +1641,136 @@ impl<'a> Visit<'a> for Uses<'_, '_, 'a> {
 
 /// An expression container the compiler may read in an effect ([`Uses`]'
 /// `visit_jsx_expression_container`): the locals used in it, in the function it is written
-/// in, and whether code that does more than read runs there ([`Uses::runs_code`]). When it
-/// does, its locals count as late: a key that follows a signal would run that code again.
+/// in. Unless the container is [`quiet`], its locals count as late: a key that follows a
+/// signal would run its code again at each write.
 struct Effect {
     functions: u32,
-    runs_code: bool,
     locals: Vec<SymbolId>,
+}
+
+/// A native element's template (the element and the native elements in it, up to an
+/// expression container or a component element): the compiler reads every dynamic attribute
+/// of it in one effect, so a moved read in one attribute runs every other again. Unless every
+/// attribute container is [`quiet`] and no element spreads, the locals in its attributes count
+/// as late (`title={open ? "a" : "b"} data-other={make()}`).
+struct Template {
+    containers: u32,
+    quiet: bool,
+    locals: Vec<SymbolId>,
+}
+
+/// The attributes the runtime sets as a live property no attribute reflects, or whose write
+/// starts the element's own work (a load, a `toggle` event): withheld for a key that follows a
+/// signal, like any namespaced attribute (`prop:…`, `attr:…`) and a custom element's.
+const LIVE: &[&str] = &[
+    "value",
+    "checked",
+    "selected",
+    "muted",
+    "indeterminate",
+    "defaultValue",
+    "defaultChecked",
+    "defaultSelected",
+    "defaultMuted",
+    "volume",
+    "currentTime",
+    "playbackRate",
+    "scrollTop",
+    "scrollLeft",
+    "srcObject",
+    "open",
+    "textContent",
+    "innerText",
+    "innerHTML",
+    "src",
+    "srcset",
+    "srcdoc",
+    "href",
+    "data",
+    "poster",
+];
+
+/// Whether evaluating `expression` runs no code but reading bindings: identifiers, literals,
+/// `!`, `typeof`, `void`, `===`, `!==`, `&&`, `||`, `??`, `?:`, a sequence, an object literal
+/// of plain keys and an array literal without spread whose parts are such, a template without
+/// substitutions, a function created (not run). A call, `new`, a member read (a getter), a
+/// conversion (`+`, `` `${x}` ``, `<`), an assignment, an update and JSX (a component or a
+/// custom element created) are not. A worklist.
+fn quiet(expression: &Expression<'_>) -> bool {
+    let mut stack = vec![expression];
+    while let Some(expression) = stack.pop() {
+        solid_kernel::work::tick();
+        match unwrap_ts(expression) {
+            Expression::Identifier(_)
+            | Expression::NullLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::ArrowFunctionExpression(_)
+            | Expression::FunctionExpression(_) => {}
+            Expression::TemplateLiteral(template) if template.expressions.is_empty() => {}
+            Expression::UnaryExpression(unary)
+                if matches!(
+                    unary.operator,
+                    UnaryOperator::LogicalNot | UnaryOperator::Typeof | UnaryOperator::Void
+                ) =>
+            {
+                stack.push(&unary.argument);
+            }
+            Expression::BinaryExpression(binary)
+                if matches!(
+                    binary.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
+                ) =>
+            {
+                stack.push(&binary.left);
+                stack.push(&binary.right);
+            }
+            Expression::LogicalExpression(logical) => {
+                stack.push(&logical.left);
+                stack.push(&logical.right);
+            }
+            Expression::ConditionalExpression(conditional) => {
+                stack.push(&conditional.test);
+                stack.push(&conditional.consequent);
+                stack.push(&conditional.alternate);
+            }
+            Expression::SequenceExpression(sequence) => stack.extend(sequence.expressions.iter()),
+            Expression::ArrayExpression(array) => {
+                for element in &array.elements {
+                    match element.as_expression() {
+                        Some(element) => stack.push(element),
+                        None => return false,
+                    }
+                }
+            }
+            Expression::ObjectExpression(object) => {
+                for property in &object.properties {
+                    let ObjectPropertyKind::ObjectProperty(property) = property else {
+                        return false;
+                    };
+                    if !matches!(
+                        property.key,
+                        PropertyKey::StaticIdentifier(_)
+                            | PropertyKey::StringLiteral(_)
+                            | PropertyKey::NumericLiteral(_)
+                    ) {
+                        return false;
+                    }
+                    stack.push(&property.value);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The locals a fix replaces whose value may be read after the render ([`Uses::late_in`]).
 enum Late {
-    /// Every one: the component is `async` or a generator, whose code may run after it returns.
+    /// Every one: the component is `async` or a generator, whose code may run after it returns,
+    /// or the module names a `MutationObserver`, whose code may see each write an update makes.
     All,
     /// Those with a use in a function written in the component (a handler, a callback, an
     /// effect, a timer, a `ref`, a row or a render prop), in a component element's attribute or

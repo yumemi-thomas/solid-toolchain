@@ -129,7 +129,8 @@ pub struct FixCase {
     /// render-time `props.init()` called twice shows.
     pub reads_once: bool,
     /// With [`FixRun::first_render`]: before each event is dispatched, the attributes and
-    /// text nodes the runtime's updates wrote since the mount are set back to what they held,
+    /// text nodes of native elements the runtime's updates wrote since the mount are set back
+    /// to what they held (never where code of the run's could see it: runner `restoreUpdates`),
     /// so a handler reads the DOM the first render left (a contract that declares
     /// `dom-reads`: a fix whose update an attribute now shows). Everything else a handler
     /// reads stays as the update left it.

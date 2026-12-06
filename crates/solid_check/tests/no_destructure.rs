@@ -574,8 +574,8 @@ fn a_narrowing_the_fix_keeps_leaves_it() {
     for (source, fixed_source) in [
         // Narrowed in place, or in the handler that uses it.
         (
-            format!("function I({{ first }}: {{ first: string | number }}) {{\n  return <b>{{typeof first === \"string\" ? first.length : first}}</b>;\n}}{i}"),
-            format!("function I(props: {{ first: string | number }}) {{\n  return <b>{{typeof props.first === \"string\" ? props.first.length : props.first}}</b>;\n}}{i}"),
+            format!("function I({{ first }}: {{ first: string | number }}) {{\n  return <b>{{typeof first === \"string\" ? first : \"n\"}}</b>;\n}}{i}"),
+            format!("function I(props: {{ first: string | number }}) {{\n  return <b>{{typeof props.first === \"string\" ? props.first : \"n\"}}</b>;\n}}{i}"),
         ),
         (
             format!("function J({{ first, n }}: {{ first: string | number; n: string }}) {{\n  return <b onClick={{() => {{ if (typeof first === \"string\") console.log(first.toUpperCase()); }}}}>{{first}}{{n}}</b>;\n}}{j}"),
@@ -1003,15 +1003,15 @@ fn a_value_handed_on_above_a_local_withholds_the_fix() {
     // is withheld (#224): `late`.
     let components = [
         (
-            "function A({ inbox, label }) { return <p>{inbox.value}{label}</p>; }",
+            "function A({ inbox, label }) { return <p>{inbox ? 'y' : 'n'}{label}</p>; }",
             false,
         ),
         (
-            "function A({ inbox, label }) { mutate(inbox); return <p>{inbox.value}{label}</p>; }",
+            "function A({ inbox, label }) { mutate(inbox); return <p>{inbox ? 'y' : 'n'}{label}</p>; }",
             false,
         ),
         (
-            "function A({ inbox, label }) { inbox.sort(); return <p>{inbox.length}{label}</p>; }",
+            "function A({ inbox, label }) { inbox.sort(); return <p>{inbox ? 'y' : 'n'}{label}</p>; }",
             false,
         ),
         (
@@ -1023,11 +1023,11 @@ fn a_value_handed_on_above_a_local_withholds_the_fix() {
             true,
         ),
         (
-            "function A({ inbox, label }) { const copy = { ...inbox }; return <p>{inbox.value}{label}</p>; }",
+            "function A({ inbox, label }) { const copy = { ...inbox }; return <p>{inbox ? 'y' : 'n'}{label}</p>; }",
             false,
         ),
         (
-            "function A({ inbox, label }) { const initial = inbox; return <p>{String(inbox === initial)}{label}</p>; }",
+            "function A({ inbox, label }) { const initial = inbox; return <p title={initial}>{label}</p>; }",
             false,
         ),
     ];
@@ -1298,7 +1298,7 @@ export const App = () => <Mailbox items={LIST.filter(Boolean)} label={String("x"
         r#"const make = () => ({ value: "before", get x() { this.value = "after"; return 1; } });
 function Mailbox({ inbox, label }) {
   const copy = { ...inbox };
-  return <p>{inbox.value}{label}</p>;
+  return <p>{inbox ? 'y' : 'n'}{label}</p>;
 }
 export const App = () => <Mailbox inbox={make()} label={String("x")} />;
 "#,
@@ -1469,7 +1469,7 @@ export const App = () => <Row item={[LABELS.a]} label={label()} />;
 fn a_parameter_fix_needs_every_key_stable() {
     let fixes = |declarations: &str, value: &str| -> Vec<usize> {
         let source = format!(
-            "import {{ createSignal, createMemo }} from 'solid-js';\n{declarations}\nfunction A({{ inbox }}) {{ return <p>{{inbox.value}}</p>; }}\nexport function App(props) {{ return <A inbox={{{value}}} />; }}"
+            "import {{ createSignal, createMemo }} from 'solid-js';\n{declarations}\nfunction A({{ inbox }}) {{ return <p>{{inbox ? 'y' : 'n'}}</p>; }}\nexport function App(props) {{ return <A inbox={{{value}}} />; }}"
         );
         check(RULE, &source)
             .iter()
@@ -1574,7 +1574,7 @@ fn a_site_spread_of_a_binding_withholds_the_parameter_fix() {
 fn a_site_spread_computed_anew_withholds_the_parameter_fix() {
     let fixes = |tag: &str| -> Vec<usize> {
         let source = format!(
-            "function A({{ inbox }}) {{ return <p>{{inbox.value}}</p>; }}{}",
+            "function A({{ inbox }}) {{ return <p>{{inbox ? 'y' : 'n'}}</p>; }}{}",
             signal_site(tag)
         );
         check(RULE, &source)
@@ -1598,7 +1598,7 @@ fn a_site_spread_computed_anew_withholds_the_parameter_fix() {
 fn a_parameter_fix_keeps_operators_that_run_no_code() {
     let fixes = |declarations: &str, value: &str| -> Vec<usize> {
         let source = format!(
-            "import {{ createSignal, createMemo }} from 'solid-js';\n{declarations}\nfunction A({{ inbox }}) {{ return <p>{{String(inbox)}}</p>; }}\nexport function App() {{ return <A inbox={{{value}}} />; }}"
+            "import {{ createSignal, createMemo }} from 'solid-js';\n{declarations}\nfunction A({{ inbox }}) {{ return <p>{{inbox ? 'y' : 'n'}}</p>; }}\nexport function App() {{ return <A inbox={{{value}}} />; }}"
         );
         check(RULE, &source)
             .iter()
@@ -1710,7 +1710,7 @@ fn a_stable_getter_keeps_every_other_gate() {
             .map(|diagnostic| diagnostic.suggestions.len())
             .collect()
     };
-    let panel = "function Panel({ open }) { return <p>{String(open)}</p>; }";
+    let panel = "function Panel({ open }) { return <p>{open ? 'y' : 'n'}</p>; }";
     assert_eq!(
         fixes(panel, "export const App = () => <Panel open={!on()} />;"),
         [1]
@@ -1721,7 +1721,7 @@ fn a_stable_getter_keeps_every_other_gate() {
             "export function App(q) { return <Panel {...q} open={!on()} />; }",
         ),
         (
-            "export function Panel({ open }) { return <p>{String(open)}</p>; }",
+            "export function Panel({ open }) { return <p>{open ? 'y' : 'n'}</p>; }",
             "export const App = () => <Panel open={!on()} />;",
         ),
         (
@@ -1759,7 +1759,7 @@ fn a_stable_getter_keeps_every_other_gate() {
     );
     assert_eq!(
         fixes(
-            "function Panel({ toString }) { return <p>{String(toString)}</p>; }",
+            "function Panel({ toString }) { return <p>{toString ? 'y' : 'n'}</p>; }",
             "export const App = () => <><Panel toString={!on()} /><Panel /></>;",
         ),
         [1]
@@ -1829,11 +1829,11 @@ fn a_late_read_of_a_signal_key_withholds_the_fix() {
     }
     // Read while the component renders, or where a native element reads it: kept.
     let kept = [
-        "function Panel({ open }) { return <i>{String(open)}</i>; }",
-        "function Panel({ open }) { const shown = String(open); console.log(open); return <i onClick={() => console.log(shown)} title={String(open)}>{shown}</i>; }",
+        "function Panel({ open }) { return <i>{open ? 'y' : 'n'}</i>; }",
+        "function Panel({ open }) { const shown = String(open); console.log(open); return <i onClick={() => console.log(shown)} title={open ? 'y' : 'n'}>{shown}</i>; }",
         "function Panel({ open }) { if (open) console.log('open'); return <i classList={{ on: open }} aria-hidden={open}>{open ? 'a' : 'b'}</i>; }",
-        "function Panel({ open }) { return <><i>{String(open)}</i><my-el open={open} /></>; }",
-        "function Panel({ open }) { const node = <b>{String(open)}</b>; return <i>{node}</i>; }",
+        "function Panel({ open }) { return <><i>{open ? 'y' : 'n'}</i>{open}</>; }",
+        "function Panel({ open }) { const node = <b>{open ? 'y' : 'n'}</b>; return <i>{node}</i>; }",
     ];
     for body in kept {
         assert_eq!(fixes(body, live), [1], "{body}");
@@ -1843,7 +1843,7 @@ fn a_late_read_of_a_signal_key_withholds_the_fix() {
     // anywhere.
     assert_eq!(
         fixes(
-            "function Panel({ open, label }) { return <i onClick={() => console.log(label)}>{String(open)}<Child x={label} /></i>; }",
+            "function Panel({ open, label }) { return <i onClick={() => console.log(label)}>{open}<Child x={label} /></i>; }",
             "<Panel open={!closed()} label=\"x\" />"
         ),
         [1]
@@ -1860,7 +1860,7 @@ fn a_late_read_of_a_signal_key_withholds_the_fix() {
     assert_eq!(member("closed()"), [0]);
     assert_eq!(member("'x'"), [1]);
     let member_kept = fixes(
-        "function Panel(props) { const { value } = props.inbox; return <i>{String(value)}</i>; }",
+        "function Panel(props) { const { value } = props.inbox; return <i>{value}</i>; }",
         "<Panel inbox={{ value: closed() }} />",
     );
     assert_eq!(member_kept, [1]);
@@ -1941,10 +1941,13 @@ fn a_local_in_a_ref_withholds_the_fix() {
 /// An expression container the compiler reads in an effect runs again at each change of what
 /// it reads: a key that follows a signal, moved there, runs code that ran once with the local
 /// at each write (`{Child({ x: open })}` creates a new `Child`, its state anew: the round-2
-/// review of #224's fix). Withheld where the local sits beside a call (the globals `String`,
-/// `Number`, `Boolean` and `Math`'s excepted), `new`, a tagged template, an assignment or
-/// `++`/`--` in a native element's attribute or child, or a fragment's child; an event
-/// handler's value is read once, at render, and keeps it.
+/// review of #224's fix). Withheld unless the container only reads bindings through operators
+/// that run no code (round 3: `String`, `Math.random()` and a conversion's `valueOf` run
+/// again too), and unless every attribute of the same template does (the compiler reads them
+/// in one effect); withheld for an attribute set as a live property or starting the element's
+/// own work (`value`, `open`, `src`, `prop:`), and for a custom element's or a `ref`'d
+/// element's (their code runs at each write). An event handler's value is read once, at
+/// render, and keeps it.
 #[test]
 fn a_signal_key_beside_code_in_an_effect_withholds_the_fix() {
     let fixes = |body: &str, site: &str| -> Vec<usize> {
@@ -1968,15 +1971,38 @@ fn a_signal_key_beside_code_in_an_effect_withholds_the_fix() {
         "function Panel({ open }) { return <p>{String(new Foo(open).v)}</p>; }",
         "function Panel({ open }) { return <p title={(saved = open, 'x')} onClick={() => console.log(saved)}>x</p>; }",
         "function Panel({ open }) { return <p>{String(open).toUpperCase()}</p>; }",
+        // Round 3: the globals run code too (`valueOf`, a random draw), so does a member read
+        // (a getter) and a conversion.
+        "function Panel({ open }) { return <p>{String(open)}</p>; }",
+        "function Panel({ open }) { return <p title={String(Math.max(Number(open), Math.random()))}>x</p>; }",
+        "function Panel({ open }) { return <p>{open.length}</p>; }",
+        "function Panel({ open }) { return <p>{`${open}`}{open + 1}</p>; }",
+        "function Panel({ open }) { return <p>{open ? <b>x</b> : null}</p>; }",
+        // A sibling attribute in the template's one effect.
+        "function Panel({ open }) { return <p title={open ? 'a' : 'b'} data-other={cx(1)}>x</p>; }",
+        "function Panel({ open }) { return <div title={open ? 'a' : 'b'}><i data-other={cx(1)}>x</i></div>; }",
+        "function Panel({ open }) { return <p title={open ? 'a' : 'b'} {...{ id: 'x' }}>x</p>; }",
+        // A live property, an element's own work, a namespaced attribute.
+        "function Panel({ open }) { return <input value={open ? 'a' : 'b'} />; }",
+        "function Panel({ open }) { return <input checked={open} />; }",
+        "function Panel({ open }) { return <details open={open}>x</details>; }",
+        "function Panel({ open }) { return <img src={open ? 'a' : 'b'} />; }",
+        "function Panel({ open }) { return <i prop:title={open ? 'a' : 'b'} />; }",
+        // A custom element, a `ref`'d element.
+        "function Panel({ open }) { return <my-el data-state={open ? 'a' : 'b'} />; }",
+        "function Panel({ open }) { return <my-el>{open}</my-el>; }",
+        "function Panel({ open }) { return <div is=\"my-div\" title={open ? 'a' : 'b'} />; }",
+        "function Panel({ open }) { return <i ref={(el) => el} title={open ? 'a' : 'b'} />; }",
     ] {
         assert_eq!(fixes(body, live), [0], "{body}");
         assert_eq!(fixes(body, bare), [0], "{body}");
     }
     for body in [
-        // Conversions by the globals, a nested element's own effect, a handler built once.
-        "function Panel({ open }) { return <p>{String(open)}{Math.max(Number(open), 0)}{Boolean(open) ? 'y' : 'n'}</p>; }",
-        "function Panel({ open }) { return <p>{Child({})}<b>{String(open)}</b></p>; }",
-        "function Panel({ open }) { const make = (v) => () => console.log(v); return <p onClick={make(open)}>{String(open)}</p>; }",
+        // Reads and operators that run no code, a nested element's own effect, a handler
+        // built once.
+        "function Panel({ open }) { return <p class={open ? 'a' : 'b'} style={{ color: open ? 'red' : 'blue' }}>{open}{!open ? 'n' : 'y'}</p>; }",
+        "function Panel({ open }) { return <p>{Child({})}<b>{open ? 'y' : 'n'}</b></p>; }",
+        "function Panel({ open }) { const make = (v) => () => console.log(v); return <p onClick={make(open)}>{open ? 'y' : 'n'}</p>; }",
     ] {
         assert_eq!(fixes(body, live), [1], "{body}");
         assert_eq!(fixes(body, bare), [1], "{body}");
@@ -1984,18 +2010,30 @@ fn a_signal_key_beside_code_in_an_effect_withholds_the_fix() {
     // A key passed plain or constant: no effect tracks its moved read.
     assert_eq!(
         fixes(
-            "function Panel({ open, n }) { return <p>{Child({ x: open })}{String(n)}</p>; }",
+            "function Panel({ open, n }) { return <p>{Child({ x: open })}{n ? 'y' : 'n'}</p>; }",
             "<Panel open=\"o\" n={on()} />"
         ),
         [1]
     );
-    // A local `String` is no global's conversion.
+    // A module naming a `MutationObserver`: its code may see each write an update makes.
     assert_eq!(
         fixes(
-            "function Panel({ open }) { const String = (v) => Child({ x: v }); return <p>{String(open)}</p>; }",
+            "const seen = new MutationObserver(() => {});\nfunction Panel({ open }) { return <p>{open}</p>; }",
             live
         ),
         [0]
+    );
+    assert_eq!(
+        fixes("function Panel({ open }) { return <p>{open}</p>; }", live),
+        [1]
+    );
+    // A sibling template (a child's own) does not share the effect.
+    assert_eq!(
+        fixes(
+            "function Panel({ open }) { return <p title={open ? 'a' : 'b'}>{cx(1)}</p>; }",
+            live
+        ),
+        [1]
     );
 }
 

@@ -189,11 +189,14 @@ What a fix may change is compared exactly otherwise:
   update (`solid/prefer-for`: a `<For>` row kept where `.map` made it again).
 - **The first render's DOM to the handlers** (`FixCase::first_render_dom`): under
   `FixRun::first_render`, a contract that declares `dom-reads` has each attribute and text node
-  the runtime's updates (`flush`) wrote set back to what it held before the next event is
-  dispatched, so a handler reads the DOM the first render and the handlers left, not the update
-  the fix is for (`solid/no-destructure`: `title={String(props.open)}` read as
-  `e.currentTarget.title`). Inserted or removed nodes, unreflected properties, and everything a
-  handler reads outside the DOM stay as the update left them.
+  of a native element the runtime's updates (`flush`) wrote set back to what it held before the
+  next event is dispatched (the DOM's own methods, taken before any module runs), so a handler
+  reads the DOM the first render and the handlers left, not the update the fix is for
+  (`solid/no-destructure`: `title={props.open ? "a" : "b"}` read as `e.currentTarget.title`).
+  Never on or in a custom element, for `open`, `src`, `href`, `value`, `checked` and the like,
+  or in a run whose code made a `MutationObserver` (a restore would run its code). Inserted or
+  removed nodes, unreflected properties, and everything a handler reads outside the DOM stay as
+  the update left them.
 - **The whole document** (#58): each DOM snapshot also logs the run's document outside its
   container (`<#container>` in its place) when it is not what it was as the container was
   attached: a `<Portal>`'s content wherever it mounts (`body`, `document.head`,

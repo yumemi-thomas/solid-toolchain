@@ -4,9 +4,9 @@ export { setClosed };
 function Panel({ open, label }) {
   const initial = String(open);
   return (
-    <div title={String(open)}>
+    <div title={open ? "open" : "closed"}>
       <button onClick={() => setClosed(true)}>a</button>
-      <i onClick={() => console.log("initial", initial)}>{String(open)}</i>
+      <i onClick={() => console.log("initial", initial)}>{open ? "open" : "closed"}</i>
       {label}
     </div>
   );

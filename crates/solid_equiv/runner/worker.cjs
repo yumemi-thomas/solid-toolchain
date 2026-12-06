@@ -36,6 +36,39 @@ globalThis.window = dom.window;
 for (const key of ["localStorage", "sessionStorage"]) {
   Object.defineProperty(globalThis, key, { value: dom.window[key], configurable: true, writable: true });
 }
+// The fix check's `firstRenderDom` restore (run.cjs, `restoreUpdates`) calls the DOM's own
+// methods, taken before any module runs (a module may wrap them), and knows whether the run's
+// code made a `MutationObserver` of its own (a restore would run its callback): the window's
+// constructor counts them; the harness uses the native one.
+{
+  const window = dom.window;
+  const data = Object.getOwnPropertyDescriptor(window.CharacterData.prototype, "data");
+  const NativeObserver = window.MutationObserver;
+  class CountedObserver extends NativeObserver {
+    constructor(callback) {
+      super(callback);
+      CountedObserver.made = true;
+    }
+  }
+  CountedObserver.made = false;
+  try {
+    window.MutationObserver = CountedObserver;
+  } catch {}
+  Object.defineProperty(window, "__harnessDom", {
+    value: Object.freeze({
+      Observer: NativeObserver,
+      Counted: CountedObserver,
+      setAttributeNS: window.Element.prototype.setAttributeNS,
+      removeAttributeNS: window.Element.prototype.removeAttributeNS,
+      getAttribute: window.Element.prototype.getAttribute,
+      hasAttribute: window.Element.prototype.hasAttribute,
+      localName: Object.getOwnPropertyDescriptor(window.Element.prototype, "localName").get,
+      parentNode: Object.getOwnPropertyDescriptor(window.Node.prototype, "parentNode").get,
+      nodeType: Object.getOwnPropertyDescriptor(window.Node.prototype, "nodeType").get,
+      setData: data.set,
+    }),
+  });
+}
 for (const key of ["Node", "Element", "HTMLElement", "SVGElement", "Event", "MouseEvent", "KeyboardEvent", "CustomEvent", "DocumentFragment", "Text", "Comment", "MutationObserver", "navigator", "location", "history", "getComputedStyle"]) {
   try {
     globalThis[key] = dom.window[key];

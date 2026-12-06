@@ -48,13 +48,18 @@ pub enum Contract {
     ///   rendering (a getter's read) counts once however often it ran (a fix that reads a value
     ///   where it is used reads it there each time). Otherwise every call counts exactly.
     /// - `changes` may name `dom-reads`, no category either, with `first_render_only`: what a
-    ///   handler reads of the DOM after the mount may differ where the runtime updated it, and
-    ///   nothing else. Before each event is dispatched, every attribute and text node the
-    ///   runtime's updates (`flush`) wrote since the mount is set back to what it held, so a
-    ///   handler reads the DOM the first render left (and its own writes, and the earlier
-    ///   handlers'). What it reads of signals, props, locals and stores, and every node the
-    ///   runtime inserted or removed, or a property no attribute reflects, stays as the update
-    ///   left it and is compared exactly, as are the first render, the server and hydration.
+    ///   handler reads of a native element's attributes and text after the mount may differ
+    ///   where the runtime updated them, and nothing else. Before each event is dispatched,
+    ///   each attribute and text node the runtime's updates (`flush`) wrote since the mount is
+    ///   set back to what it held, through the DOM's own methods (taken before any module
+    ///   runs), so a handler reads what the first render left (and its own writes, and the
+    ///   earlier handlers'). Never where code of the run's could see the restore: not on a
+    ///   custom element (`attributeChangedCallback`) or in one, not for an attribute that
+    ///   starts the element's work or stands for a live property (`open`, `src`, `href`,
+    ///   `value`, `checked`, …), and not at all in a run whose code made a `MutationObserver`.
+    ///   What a handler reads of signals, props, locals and stores, every node the runtime
+    ///   inserted or removed, and a property no attribute reflects stay as the update left
+    ///   them and are compared exactly, as are the first render, the server and hydration.
     /// - `absent_props`: the client also renders every root with no props (each `undefined`),
     ///   which must render the same where the original renders it without an error: the else
     ///   branches and defaults a stub (always there, always truthy) never reaches.

@@ -259,6 +259,8 @@ class Run {
     this.graph = graph;
     this.env = env;
     this.window = window;
+    // Whether this run's code made a `MutationObserver` (`dispatchAll`'s restore).
+    if (window?.__harnessDom) window.__harnessDom.Counted.made = false;
     this.options = options;
     this.entries = [];
     this.host = createHost(window);
@@ -519,8 +521,10 @@ class Run {
   dispatchAll(container) {
     const bound = [...this.boundEvents].filter(type => type !== "click").sort();
     const elements = [...container.querySelectorAll("*")].slice(0, 64);
-    const observer = new this.window.MutationObserver(() => {});
-    const restore = !!this.options.fixCheck?.firstRenderDom;
+    const harness = this.window.__harnessDom;
+    const observer = new (harness?.Observer ?? this.window.MutationObserver)(() => {});
+    // Never where the run's code made an observer of its own: a restore would run its callback.
+    const restore = !!this.options.fixCheck?.firstRenderDom && !!harness && !harness.Counted.made;
     observer.observe(container, {
       subtree: true,
       childList: true,
@@ -554,8 +558,8 @@ class Run {
           for (let at = start; at < this.entries.length; at++) this.handlerEntries.add(at);
           this.dispatching = null;
           this.flush();
-          if (restore) {
-            restoreUpdates(observer.takeRecords());
+          if (restore && !harness.Counted.made) {
+            restoreUpdates(observer.takeRecords(), harness);
             observer.takeRecords();
           }
         }
@@ -793,17 +797,30 @@ function normalizeFixCheck(text) {
 }
 
 // The attributes and text nodes the runtime's update wrote (`records`, a flush's), set back to
-// what they held before it, newest first (`firstRenderDom`). Inserted or removed nodes are
-// left as they are.
-function restoreUpdates(records) {
+// what they held before it, newest first (`firstRenderDom`), through the DOM's own methods
+// (`harness`, taken before any module ran). Only where no code of the run's can see the write:
+// never on a custom element (its `attributeChangedCallback`; `is=`, or a name with `-`) nor a
+// text node in one, nor an attribute whose write starts the element's own work or is not what
+// a live property holds (`RESTORE_SKIPS`: `open` fires `toggle`, `src` loads, `value`). The
+// run's own `MutationObserver`s are excluded by the caller. Inserted or removed nodes are left
+// as they are.
+const RESTORE_SKIPS = new Set([
+  "open", "src", "srcset", "srcdoc", "href", "data", "poster", "value", "checked", "selected", "muted",
+]);
+function restoreUpdates(records, harness) {
+  const custom = element =>
+    harness.localName.call(element).includes("-") || harness.hasAttribute.call(element, "is");
   for (let at = records.length - 1; at >= 0; at--) {
     const record = records[at];
     if (record.type === "attributes") {
       const { target, attributeName, attributeNamespace, oldValue } = record;
-      if (oldValue === null) target.removeAttributeNS(attributeNamespace, attributeName);
-      else target.setAttributeNS(attributeNamespace, attributeName, oldValue);
+      if (custom(target) || RESTORE_SKIPS.has(attributeName.toLowerCase())) continue;
+      if (oldValue === null) harness.removeAttributeNS.call(target, attributeNamespace, attributeName);
+      else harness.setAttributeNS.call(target, attributeNamespace, attributeName, oldValue);
     } else if (record.type === "characterData") {
-      record.target.data = record.oldValue ?? "";
+      const parent = harness.parentNode.call(record.target);
+      if (!parent || (harness.nodeType.call(parent) === 1 && custom(parent))) continue;
+      harness.setData.call(record.target, record.oldValue ?? "");
     }
   }
 }

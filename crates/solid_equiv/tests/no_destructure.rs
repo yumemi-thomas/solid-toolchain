@@ -393,7 +393,9 @@ function mutate(b) { b.value = "after"; }
 function Mailbox({ inbox }) {
   const initial = inbox;
   mutate(inbox);
-  return <p>{inbox.value}|{String(inbox === initial)}</p>;
+  const read1 = inbox.value;
+  const read2 = String(inbox === initial);
+  return <p>{read1}|{read2}</p>;
 }
 export const App = () => <Mailbox inbox={box()} />;
 "#,
@@ -425,7 +427,10 @@ const [box, setBox] = createSignal({ n: 0, get value() { this.n++; return "v" + 
 export { setBox };
 function Mailbox({ inbox }) {
   const initial = inbox;
-  return <p>{inbox.value}|{inbox.value}|{String(inbox === initial)}</p>;
+  const read1 = inbox.value;
+  const read2 = inbox.value;
+  const read3 = String(inbox === initial);
+  return <p>{read1}|{read2}|{read3}</p>;
 }
 export const App = () => <Mailbox inbox={box()} />;
 "#,
@@ -746,7 +751,9 @@ const [box, setBox] = createSignal({ value: "v" });
 export { setBox };
 function Mailbox({ inbox, n }) {
   const initial = inbox;
-  return <p>{inbox.value}{n}{String(inbox === initial)}</p>;
+  const read1 = inbox.value;
+  const read2 = String(inbox === initial);
+  return <p>{read1}{n}{read2}</p>;
 }
 export const App = () => <Mailbox {...{ inbox: box(), n: 1 }} />;
 "#,
@@ -1003,7 +1010,10 @@ const [closed, setClosed] = createSignal(false);
 export { setClosed };
 function Panel({ open }) {
   const initial = open;
-  return <p>{String(open)}|{String(open)}|{String(open === initial)}</p>;
+  const read1 = String(open);
+  const read2 = String(open);
+  const read3 = String(open === initial);
+  return <p>{read1}|{read2}|{read3}</p>;
 }
 export const App = () => <Panel open={!closed()} />;
 "#,
@@ -1016,7 +1026,9 @@ export const App = () => <Panel open={!closed()} />;
 const [mode, setMode] = createSignal("edit");
 export { setMode };
 function Panel({ active }) {
-  return <p>{String(active)}|{String(active)}</p>;
+  const read1 = String(active);
+  const read2 = String(active);
+  return <p>{read1}|{read2}</p>;
 }
 export const App = () => <Panel active={mode() === "edit"} />;
 "#,
@@ -1048,7 +1060,9 @@ function mutate(b) { b.value = "after"; }
 function Mailbox({ inbox }) {
   const initial = inbox;
   mutate(inbox);
-  return <p>{inbox.value}|{String(inbox === initial)}</p>;
+  const read1 = inbox.value;
+  const read2 = String(inbox === initial);
+  return <p>{read1}|{read2}</p>;
 }
 export const App = () => <Mailbox inbox={box() ?? NONE} />;
 "#,
@@ -1062,7 +1076,9 @@ export const App = () => <Mailbox inbox={box() ?? NONE} />;
 const [closed, setClosed] = createSignal(false);
 export { setClosed };
 function Panel({ open, n }) {
-  return <p>{String(open)}|{String(open)}|{n}</p>;
+  const read1 = String(open);
+  const read2 = String(open);
+  return <p>{read1}|{read2}|{n}</p>;
 }
 export const App = () => <Panel {...{ open: !closed(), n: 1 }} />;
 "#,
@@ -1076,7 +1092,9 @@ export const App = () => <Panel {...{ open: !closed(), n: 1 }} />;
 const [closed, setClosed] = createSignal(false);
 export { setClosed };
 function Panel({ children }) {
-  return <p>{String(children)}|{String(children)}</p>;
+  const read1 = String(children);
+  const read2 = String(children);
+  return <p>{read1}|{read2}</p>;
 }
 export const App = () => <Panel>{!closed()}</Panel>;
 "#,
@@ -1093,7 +1111,10 @@ const [closed, setClosed] = createSignal(false);
 export { setClosed };
 const P = { n: 1 };
 function Panel({ open, toString }) {
-  return <p>{String(open)}|{typeof toString}|{String(open)}</p>;
+  const read1 = String(open);
+  const read2 = typeof toString;
+  const read3 = String(open);
+  return <p>{read1}|{read2}|{read3}</p>;
 }
 export const App = () => <><Panel {...P} open={!closed()} toString={!closed()} /><Panel open={!closed()} n={2} /></>;
 "#,
@@ -1235,7 +1256,9 @@ function Mailbox(props) {
   const { value } = props.inbox;
   const initial = value;
   mutate(value);
-  return <p>{value.text}|{String(value === initial)}</p>;
+  const read1 = value.text;
+  const read2 = String(value === initial);
+  return <p data-v={value ? "v" : "-"}>{read1}|{read2}</p>;
 }
 export const App = () => <Mailbox inbox={{ value: box(), n: 1 }} />;
 "#,

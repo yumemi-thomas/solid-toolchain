@@ -2,7 +2,7 @@ import { createSignal } from "solid-js";
 const [closed, setClosed] = createSignal(false);
 export { setClosed };
 function Panel({ open }) {
-  const label = <b>{String(open)}</b>;
+  const label = <b>{open ? "true" : "false"}</b>;
   return (
     <div>
       <button onClick={() => setClosed(true)}>a</button>

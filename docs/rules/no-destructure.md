@@ -213,24 +213,37 @@ withheld, and `no-destructure-handler-tracked.tsx` and `no-destructure-handler-g
 local given as a native element's handler, read once when the element is built) keep the fix
 where the reads are at render.
 
-The same holds for a use the compiler reads in an effect beside code that does more than read:
-a call (but `String`, `Number`, `Boolean` and `Math`'s, the globals), `new`, a tagged template,
-an assignment or `++`/`--`, in a native element's attribute or child, or a fragment's child.
-The effect runs again at each change of the moved read, and that code with it, where it ran
-once with the local: `{Child({ x: open })}` creates a new `Child` at each write, its state
-anew, and a node a handler was given is replaced (`no-destructure-call-child.tsx`);
-`title={(saved = open, "x")}` writes `saved` again (`no-destructure-seq-assign.tsx`). An event
-handler's value is read once, when the element is built: `onClick={make(open)}` keeps the fix
-(`no-destructure-handler-call.tsx`).
+The same holds for a use the compiler reads in an effect (a native element's attribute or
+child, a fragment's child) unless that expression only reads bindings through operators that
+run no code (`open`, `open ? "a" : "b"`, `!open`, `{ on: open }`): no call, the globals'
+`String`, `Number` and `Math.*` included, no member read (a getter), no conversion (`+`,
+`` `${open}` ``), no `new`, assignment or JSX. The effect runs again at each change of the moved
+read, and that code with it, where it ran once with the local: `{Child({ x: open })}` creates
+a new `Child` at each write (`no-destructure-call-child.tsx`); `title={(saved = open, "x")}`
+writes `saved` again (`-seq-assign.tsx`); `Math.random()` draws again, a conversion's
+`valueOf` runs again (`-math-random.tsx`, `-math-coercion.tsx`). The compiler reads every
+dynamic attribute of a template (an element and the native elements in it) in one effect, so
+an attribute needs every other attribute of its template quiet too, and no spread there:
+`title={open ? "a" : "b"} data-other={make()}` calls `make` again (`-sibling-attribute-call.tsx`).
+An event handler's value is read once, when the element is built: `onClick={make(open)}` keeps
+the fix (`-handler-call.tsx`).
 
-A handler that reads the DOM the fix now updates (`title={String(open)}` and
-`e.currentTarget.title`, `prop:title`, a stored element's `textContent`) reads the new value
-after a write, where the original kept the first one. That is the update the fix is for, and
-the fix gate's contract declares it (`dom-reads`: before each event, what the runtime's
-updates wrote to an attribute or a text node is set back to what the first render left; the
-reproductions `no-destructure-title-read.tsx`, `-prop-title-read.tsx`,
-`-stored-element-read.tsx`). Everything else a handler reads, the prop itself or a local
-computed from it, is compared exactly.
+Withheld too, for such a key, in an attribute the runtime sets as a live property or whose
+write starts the element's own work (`value`, `checked`, `selected`, `muted`, `indeterminate`,
+`open`, `src`, `href`, `textContent`, any `prop:` or namespaced attribute:
+`-input-value.tsx`), and anywhere in a custom element (a name with `-`, or `is=`: its
+`attributeChangedCallback` runs at each write, `-custom-element-callback.tsx`) or a native
+element given a `ref` (its code may wrap what the runtime calls, `-wrapped-setter.tsx`).
+
+A handler that reads a native element's attribute or text the fix now updates
+(`title={open ? "a" : "b"}` and `e.currentTarget.title`, a stored element's `textContent`)
+reads the new value after a write, where the original kept the first one. That is the update
+the fix is for, and the fix gate's contract declares it (`dom-reads`: before each event, what
+the runtime's updates wrote to a native element's attribute or text node is set back to what
+the first render left, through the DOM's own methods; never on or in a custom element, for a
+live or working attribute, or where the program made a `MutationObserver`; the reproductions
+`no-destructure-title-read.tsx`, `-stored-element-read.tsx`). Everything else a handler reads,
+the prop itself or a local computed from it, is compared exactly.
 
 **A `ref` given the local withholds the fix, for every key.** The compiler assigns a `ref`
 whose value is not a function: `ref={r}` compiles to `r = el` (on a component, `ref(r$) { … r

@@ -7,7 +7,7 @@ function Panel({ open }) {
     <div>
       <button onClick={() => setClosed(true)}>a</button>
       <i onClick={make(open)}>b</i>
-      <u>{String(open)}</u>
+      <u>{open ? "y" : "n"}</u>
     </div>
   );
 }
